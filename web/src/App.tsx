@@ -82,9 +82,9 @@ export const App: React.FC = () => {
   const [showFingerNumbers, setShowFingerNumbers] = useState<boolean>(true);
   const [showPcShortcuts, setShowPcShortcuts] = useState<boolean>(false);
 
-  // Drawers & overlays
+  // Drawers & overlays (Paper Piano A4 HUD open by default for immediate live camera view)
   const [libraryOpen, setLibraryOpen] = useState<boolean>(false);
-  const [paperHudOpen, setPaperHudOpen] = useState<boolean>(false);
+  const [paperHudOpen, setPaperHudOpen] = useState<boolean>(true);
   const [paperStatus, setPaperStatus] = useState<PaperStatus>(() =>
     createInitialSimulatedStatus(DEFAULT_PAPER_WS_URL)
   );
@@ -302,8 +302,8 @@ export const App: React.FC = () => {
     );
     bridgeRef.current = bridge;
 
-    // Enable Demo Paper-Cam Simulator by default so HACKA_2 A4 status is immediately ready
-    bridge.setSimulated(true);
+    // Auto-connect to live Python vision backend; fall back silently to Demo Simulator if offline
+    bridge.connectOrFallbackToSim(DEFAULT_PAPER_WS_URL);
     void bridge.initWebMidi();
 
     return () => {

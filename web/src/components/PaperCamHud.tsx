@@ -96,6 +96,11 @@ function quadLabelPoint(key: TrackedKeyPolygon): [number, number] {
   return [(topMidX + (botMidX - topMidX) * t) * 1000, (topMidY + (botMidY - topMidY) * t) * 1000];
 }
 
+function buildStreamSrc(videoUrl: string, nonce: number): string {
+  const sep = videoUrl.includes('?') ? '&' : '?';
+  return `${videoUrl}${sep}t=${nonce}`;
+}
+
 export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   open,
   status,
@@ -114,17 +119,80 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   const [webcamError, setWebcamError] = useState<string | null>(null);
   const [streamAspect, setStreamAspect] = useState<number>(16 / 9);
   const [streamFailed, setStreamFailed] = useState(false);
+  const [streamLoaded, setStreamLoaded] = useState(false);
+  const [streamNonce, setStreamNonce] = useState(1);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const prevConnectedRef = useRef(false);
+  const retryCountRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+
+  const isWsConnected = status.state !== 'DISCONNECTED' && !status.simulated;
 
   useEffect(() => {
     setUrlInput(status.wsUrl);
   }, [status.wsUrl]);
 
+  // Reset & refresh MJPEG stream cleanly when WS reconnects or videoUrl changes
   useEffect(() => {
+    const justConnected = isWsConnected && !prevConnectedRef.current;
+    prevConnectedRef.current = isWsConnected;
+
+    if (justConnected || (isWsConnected && status.videoUrl)) {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      retryCountRef.current = 0;
+      setStreamFailed(false);
+      setStreamLoaded(false);
+      setStreamNonce((n) => n + 1);
+    } else if (!isWsConnected) {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      setStreamLoaded(false);
+    }
+  }, [isWsConnected, status.videoUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleRetryStream = () => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    retryCountRef.current = 0;
     setStreamFailed(false);
-  }, [status.videoUrl]);
+    setStreamLoaded(false);
+    setStreamNonce((n) => n + 1);
+  };
+
+  const handleStreamError = () => {
+    setStreamLoaded(false);
+    if (isWsConnected && retryCountRef.current < 3) {
+      retryCountRef.current += 1;
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        setStreamFailed(false);
+        setStreamNonce((n) => n + 1);
+      }, 1200);
+      return;
+    }
+    setStreamFailed(true);
+  };
 
   const stopWebcam = () => {
     if (streamRef.current) {
@@ -203,7 +271,6 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
 
   if (!open) return null;
 
-  const isWsConnected = status.state !== 'DISCONNECTED' && !status.simulated;
   const hasLiveMjpeg = Boolean(status.videoUrl) && !status.simulated && !streamFailed;
   const waitingSet = new Set(waitingMidis);
   const totalKeys = status.totalKeys ?? 25;
@@ -332,15 +399,19 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
             {/* Layer 1: Live MJPEG stream from Python backend OR optional Browser Webcam */}
             {hasLiveMjpeg && status.videoUrl ? (
               <img
-                src={status.videoUrl}
+                key={streamNonce}
+                src={buildStreamSrc(status.videoUrl, streamNonce)}
                 alt="Live Paper Piano Camera Feed"
                 onLoad={(e) => {
                   const img = e.currentTarget;
                   if (img.naturalWidth > 0 && img.naturalHeight > 0) {
                     setStreamAspect(img.naturalWidth / img.naturalHeight);
                   }
+                  retryCountRef.current = 0;
+                  setStreamFailed(false);
+                  setStreamLoaded(true);
                 }}
-                onError={() => setStreamFailed(true)}
+                onError={handleStreamError}
                 className={`absolute inset-0 h-full w-full object-fill ${
                   status.darkModeBoost ? 'brightness-135 contrast-115' : ''
                 }`}
@@ -355,6 +426,25 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 }`}
               />
             ) : null}
+
+            {/* Connecting / Retry Stream Overlay when WS is connected but MJPEG hasn't loaded yet */}
+            {isWsConnected && (!hasLiveMjpeg || !streamLoaded) && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[#060a14]/75 backdrop-blur-xs">
+                <span className="font-mono text-[10.5px] text-slate-300">
+                  {streamFailed ? 'Camera stream interrupted' : 'Camera connecting…'}
+                </span>
+                {streamFailed && (
+                  <button
+                    type="button"
+                    onClick={handleRetryStream}
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-500/25 px-2.5 py-1 text-[10px] font-semibold text-sky-200 ring-1 ring-sky-400/45 transition hover:bg-sky-500/35"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Retry stream</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Layer 2: Exact 1:1 Individual 25-Key Polygon SVG Overlay */}
             <svg

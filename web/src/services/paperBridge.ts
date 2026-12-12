@@ -307,6 +307,9 @@ export class PaperPianoBridge {
   private simFingers = new Map<number, PaperFingerOverlay>();
   private simFingerId = 1;
   private simTimer: number | null = null;
+  private connectTimeoutTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private autoReconnectUrl: string | null = null;
   private midiAccess: MIDIAccess | null = null;
   private midiInputs = new Set<MIDIInput>();
   private disposed = false;
@@ -356,12 +359,30 @@ export class PaperPianoBridge {
   }
 
   public connect(url?: string): void {
+    this.openSocket(url, { fallbackToSim: false, autoReconnect: true });
+  }
+
+  /**
+   * Auto-connect to the local Python vision backend on startup.
+   * - If the backend connects within ~1.5s, stays in Live Camera mode and auto-reconnects
+   *   gently every 2s if the backend restarts later.
+   * - If no local Python backend is running initially, falls back silently to Simulator mode.
+   */
+  public connectOrFallbackToSim(url?: string): void {
+    this.openSocket(url, { fallbackToSim: true, autoReconnect: true });
+  }
+
+  private openSocket(
+    url: string | undefined,
+    opts: { fallbackToSim: boolean; autoReconnect: boolean }
+  ): void {
     if (this.disposed) return;
     const targetUrl = (url ?? this.status.wsUrl).trim() || DEFAULT_PAPER_WS_URL;
 
-    // Stop simulation if user explicitly connects to a real backend
+    this.clearTimersInternal();
     this.stopSimulationInternal();
     this.closeSocketInternal();
+    this.autoReconnectUrl = opts.autoReconnect ? targetUrl : null;
 
     this.status = {
       ...this.status,
@@ -386,17 +407,76 @@ export class PaperPianoBridge {
     this.emitStatus();
 
     if (typeof WebSocket === 'undefined') {
-      this.status = { ...this.status, state: 'DISCONNECTED' };
-      this.emitStatus();
+      if (opts.fallbackToSim) {
+        this.setSimulated(true);
+      } else {
+        this.status = { ...this.status, state: 'DISCONNECTED' };
+        this.emitStatus();
+      }
       return;
     }
+
+    let openedOnce = false;
+    let settledFailure = false;
+
+    const handleDisconnect = () => {
+      if (settledFailure || this.disposed) return;
+      settledFailure = true;
+      this.clearConnectTimeoutInternal();
+      this.closeSocketInternal();
+
+      if (!openedOnce && opts.fallbackToSim) {
+        this.autoReconnectUrl = null;
+        this.setSimulated(true);
+        return;
+      }
+
+      if (!this.status.simulated) {
+        this.status = {
+          ...this.status,
+          state: 'DISCONNECTED',
+          fps: 0,
+          dotsVisible: 0,
+          keysLocked: 0,
+          videoUrl: null,
+          activeFingers: [],
+          trackedKeys: [],
+          shadowModel: null,
+          shadowModelLoaded: false,
+          shadowLatencyMs: 0,
+        };
+        this.emitStatus();
+
+        if (openedOnce && this.autoReconnectUrl && typeof window !== 'undefined') {
+          const retryUrl = this.autoReconnectUrl;
+          this.clearReconnectTimerInternal();
+          this.reconnectTimer = window.setTimeout(() => {
+            this.reconnectTimer = null;
+            if (!this.disposed && !this.status.simulated && this.autoReconnectUrl === retryUrl) {
+              this.openSocket(retryUrl, { fallbackToSim: false, autoReconnect: true });
+            }
+          }, 2000);
+        }
+      }
+    };
 
     try {
       const socket = new WebSocket(targetUrl);
       this.ws = socket;
 
+      if (opts.fallbackToSim && typeof window !== 'undefined') {
+        this.connectTimeoutTimer = window.setTimeout(() => {
+          this.connectTimeoutTimer = null;
+          if (!openedOnce && this.ws === socket && !this.disposed) {
+            handleDisconnect();
+          }
+        }, 1500);
+      }
+
       socket.onopen = () => {
         if (this.ws !== socket || this.disposed) return;
+        openedOnce = true;
+        this.clearConnectTimeoutInternal();
         this.status = {
           ...this.status,
           state: 'SEARCHING',
@@ -416,59 +496,24 @@ export class PaperPianoBridge {
       };
 
       socket.onerror = () => {
-        // Gracefully handle offline backend without console error spam
         if (this.ws !== socket || this.disposed) return;
-        this.closeSocketInternal();
-        this.status = {
-          ...this.status,
-          state: 'DISCONNECTED',
-          fps: 0,
-          dotsVisible: 0,
-          keysLocked: 0,
-          videoUrl: null,
-          activeFingers: [],
-          trackedKeys: [],
-        };
-        this.emitStatus();
+        handleDisconnect();
       };
 
       socket.onclose = () => {
         if (this.ws !== socket || this.disposed) return;
         this.ws = null;
-        if (!this.status.simulated) {
-          this.status = {
-            ...this.status,
-            state: 'DISCONNECTED',
-            fps: 0,
-            dotsVisible: 0,
-            keysLocked: 0,
-            videoUrl: null,
-            activeFingers: [],
-            trackedKeys: [],
-          };
-          this.emitStatus();
-        }
+        handleDisconnect();
       };
     } catch {
       this.ws = null;
-      this.status = {
-        ...this.status,
-        state: 'DISCONNECTED',
-        fps: 0,
-        dotsVisible: 0,
-        keysLocked: 0,
-        videoUrl: null,
-        activeFingers: [],
-        trackedKeys: [],
-        shadowModel: null,
-        shadowModelLoaded: false,
-        shadowLatencyMs: 0,
-      };
-      this.emitStatus();
+      handleDisconnect();
     }
   }
 
   public disconnect(): void {
+    this.autoReconnectUrl = null;
+    this.clearTimersInternal();
     this.closeSocketInternal();
     this.stopSimulationInternal();
     this.status = {
@@ -499,6 +544,8 @@ export class PaperPianoBridge {
   public setSimulated(enabled: boolean): void {
     if (this.disposed) return;
     if (enabled) {
+      this.autoReconnectUrl = null;
+      this.clearTimersInternal();
       this.closeSocketInternal();
       this.simFingers.clear();
       const bendSim = this.status.bendSim ?? 'none';
@@ -901,6 +948,25 @@ export class PaperPianoBridge {
     }
   }
 
+  private clearConnectTimeoutInternal(): void {
+    if (this.connectTimeoutTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
+  }
+
+  private clearReconnectTimerInternal(): void {
+    if (this.reconnectTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private clearTimersInternal(): void {
+    this.clearConnectTimeoutInternal();
+    this.clearReconnectTimerInternal();
+  }
+
   private stopSimulationInternal(): void {
     if (this.simTimer !== null && typeof window !== 'undefined') {
       window.clearInterval(this.simTimer);
@@ -927,6 +993,8 @@ export class PaperPianoBridge {
 
   public dispose(): void {
     this.disposed = true;
+    this.autoReconnectUrl = null;
+    this.clearTimersInternal();
     this.closeSocketInternal();
     this.stopSimulationInternal();
     for (const input of this.midiInputs) {
