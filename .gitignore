@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+web/dist/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+
+# Python / local env
+.venv/
+__pycache__/
+*.pyc
+.env*

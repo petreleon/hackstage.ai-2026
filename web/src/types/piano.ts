@@ -1,0 +1,128 @@
+/**
+ * Shared TypeScript contracts for PaperSynthesia (Compact A4 F3–F5).
+ * Aligned with HACKA_2's 25-key compact A4 sheet geometry and Web Audio / Synthesia engine.
+ */
+
+export type Hand = 'left' | 'right';
+
+export type PlayMode = 'watch' | 'practice' | 'rhythm' | 'freeplay';
+
+export type TimbreId = 'grand' | 'warm' | 'bright';
+
+export type PaperLockState = 'DISCONNECTED' | 'SEARCHING' | 'HOLD' | 'LOCKED';
+
+/** Normalized keyboard key geometry for exact 1:1 waterfall <-> keyboard alignment. */
+export interface PianoKeyDef {
+  midi: number;
+  noteName: string;
+  octave: number;
+  isBlack: boolean;
+  /** Zero-based index among the 15 white keys (for black keys, the immediately preceding white key index). */
+  whiteIndex: number;
+  /** Left edge in keyboard-normalized [0, 1] horizontal coordinates. */
+  xNorm: number;
+  /** Key width in keyboard-normalized [0, 1] horizontal coordinates. */
+  widthNorm: number;
+  /** Key height relative to white-key height (1.0 for white keys, 73/118 for black keys). */
+  heightNorm: number;
+  /** Optional display label for the ergonomic PC keyboard shortcut (e.g. "Z", "S", "T"). */
+  pcKey?: string;
+}
+
+/** Single scheduled note event in a song arrangement. */
+export interface SongNote {
+  id: string;
+  midi: number;
+  /** Note onset time in seconds from song start. */
+  time: number;
+  /** Note duration in seconds. */
+  duration: number;
+  /** Normalized MIDI velocity in (0, 1]. */
+  velocity: number;
+  hand: Hand;
+  /** Suggested piano finger number (1 = thumb .. 5 = pinky). */
+  finger?: number;
+  /** Optional syllable or lyric cue displayed on the stage. */
+  lyric?: string;
+}
+
+/** Complete playable song arrangement constrained to F3–F5 (MIDI 53..77). */
+export interface Song {
+  id: string;
+  title: string;
+  artist: string;
+  difficulty: 'Beginner' | 'Intermediate' | 'Advanced';
+  bpm: number;
+  duration: number;
+  timeSignature: [number, number];
+  description: string;
+  source?: 'hacka2' | 'builtin' | 'midi';
+  notes: SongNote[];
+}
+
+/** Live depressed key state used by the waterfall stage and piano keyboard. */
+export interface ActiveKeyState {
+  midi: number;
+  velocity: number;
+  source: 'user' | 'auto' | 'paper' | 'midi';
+  hand?: Hand;
+  startedAt: number;
+}
+
+/** Cumulative performance metrics for Practice and Rhythm modes. */
+export interface ScoreStats {
+  score: number;
+  streak: number;
+  maxStreak: number;
+  perfect: number;
+  good: number;
+  miss: number;
+  totalHit: number;
+  /** Accuracy percentage in [0, 100]. */
+  accuracy: number;
+}
+
+/** Transient hit-judgment event rendered at the Synthesia strike line. */
+export interface HitFeedback {
+  id: number;
+  midi: number;
+  kind: 'perfect' | 'good' | 'miss';
+  timestamp: number;
+}
+
+/** Normalized [0, 1] x [0, 1] fingertip contact telemetry from HACKA_2 A4 sheet tracking. */
+export interface PaperFingerOverlay {
+  id: number;
+  /** Horizontal normalized 4-dot sheet coordinate [0, 1]. */
+  u: number;
+  /** Vertical normalized 4-dot sheet coordinate [0, 1]. */
+  v: number;
+  pressed: boolean;
+  midi?: number;
+}
+
+/** Connection and optical tracking telemetry for the A4 Paper Piano bridge. */
+export interface PaperStatus {
+  state: PaperLockState;
+  fps: number;
+  dotsVisible: number;
+  calibrated: boolean;
+  darkModeBoost: boolean;
+  wsUrl: string;
+  simulated: boolean;
+  activeFingers: PaperFingerOverlay[];
+}
+
+/** Immutable snapshot of PlaybackEngine state synchronized into React UI. */
+export interface PlaybackSnapshot {
+  currentTime: number;
+  isPlaying: boolean;
+  isWaitingForInput: boolean;
+  waitingMidis: number[];
+  tempoScale: number;
+  loopStart: number | null;
+  loopEnd: number | null;
+  playMode: PlayMode;
+  activeHands: { left: boolean; right: boolean };
+  stats: ScoreStats;
+}

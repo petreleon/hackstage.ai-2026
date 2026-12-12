@@ -1,0 +1,739 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { pianoSynth } from './audio/pianoSynth';
+import { FallingNotesCanvas, type FreeplayNoteBar } from './components/FallingNotesCanvas';
+import { PaperCamHud } from './components/PaperCamHud';
+import { PianoKeyboard } from './components/PianoKeyboard';
+import { SongLibraryDrawer } from './components/SongLibraryDrawer';
+import { StageOverlay } from './components/StageOverlay';
+import { TopTransportBar } from './components/TopTransportBar';
+import { PlaybackEngine } from './engine/playbackEngine';
+import { MIDI_MAX, MIDI_MIN, PC_KEY_TO_MIDI } from './music/pianoLayout';
+import { BUILTIN_SONGS } from './music/songs';
+import { DEFAULT_PAPER_WS_URL, PaperPianoBridge } from './services/paperBridge';
+import type {
+  ActiveKeyState,
+  Hand,
+  HitFeedback,
+  PaperStatus,
+  PlayMode,
+  PlaybackSnapshot,
+  Song,
+  TimbreId,
+} from './types/piano';
+
+function shallowEqualHandMap(a: Record<number, Hand>, b: Record<number, Hand>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = Number(keysA[i]);
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function sameNumberArray(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export const App: React.FC = () => {
+  // Song catalog (HACKA_2 guided + classics + imported MIDI)
+  const [songs, setSongs] = useState<Song[]>(() => BUILTIN_SONGS);
+  const [activeSong, setActiveSong] = useState<Song>(() => BUILTIN_SONGS[0]);
+
+  // Core playback engine & bridge refs
+  const engineRef = useRef<PlaybackEngine | null>(null);
+  if (!engineRef.current) {
+    engineRef.current = new PlaybackEngine(BUILTIN_SONGS[0]);
+  }
+  const bridgeRef = useRef<PaperPianoBridge | null>(null);
+
+  // High-frequency refs read directly inside rAF canvas
+  const currentTimeRef = useRef<number>(0);
+  const freeplayNotesRef = useRef<FreeplayNoteBar[]>([]);
+  const freeplayBarIdRef = useRef<number>(1);
+  const activeFreeplayByKeyRef = useRef<Map<string, FreeplayNoteBar>>(new Map());
+  const heldSourcesRef = useRef<Map<number, Map<string, ActiveKeyState>>>(new Map());
+  const heldPcKeysRef = useRef<Map<string, number>>(new Map());
+
+  // React UI state synced cleanly from engine & bridge
+  const [snapshot, setSnapshot] = useState<PlaybackSnapshot>(() =>
+    engineRef.current!.getSnapshot()
+  );
+  const [activeKeys, setActiveKeys] = useState<Record<number, ActiveKeyState>>({});
+  const [upcomingMidis, setUpcomingMidis] = useState<Record<number, Hand>>({});
+  const [hitFeedbacks, setHitFeedbacks] = useState<HitFeedback[]>([]);
+  const [activeLyric, setActiveLyric] = useState<string | null>(null);
+
+  // Audio & visual preferences
+  const [volume, setVolume] = useState<number>(() => pianoSynth.getVolume());
+  const [timbre, setTimbre] = useState<TimbreId>(() => pianoSynth.getTimbre());
+  const [sustain, setSustain] = useState<boolean>(() => pianoSynth.getSustain());
+  const [metronome, setMetronome] = useState<boolean>(false);
+  const [showNoteLabels, setShowNoteLabels] = useState<boolean>(true);
+  const [showFingerNumbers, setShowFingerNumbers] = useState<boolean>(true);
+  const [showPcShortcuts, setShowPcShortcuts] = useState<boolean>(false);
+
+  // Drawers & overlays
+  const [libraryOpen, setLibraryOpen] = useState<boolean>(false);
+  const [paperHudOpen, setPaperHudOpen] = useState<boolean>(false);
+  const [paperStatus, setPaperStatus] = useState<PaperStatus>({
+    state: 'LOCKED',
+    fps: 30,
+    dotsVisible: 4,
+    calibrated: true,
+    darkModeBoost: false,
+    wsUrl: DEFAULT_PAPER_WS_URL,
+    simulated: true,
+    activeFingers: [],
+  });
+  const [midiDevices, setMidiDevices] = useState<string[]>([]);
+
+  // Refs to avoid stale closures in event listeners
+  const libraryOpenRef = useRef(libraryOpen);
+  libraryOpenRef.current = libraryOpen;
+  const playModeRef = useRef<PlayMode>(snapshot.playMode);
+  playModeRef.current = snapshot.playMode;
+
+  const rebuildActiveKeys = useCallback(() => {
+    const next: Record<number, ActiveKeyState> = {};
+    for (const [midi, sources] of heldSourcesRef.current.entries()) {
+      // Prefer user/paper/midi state over auto state if both hold the same key
+      let chosen: ActiveKeyState | undefined;
+      for (const state of sources.values()) {
+        if (!chosen || (chosen.source === 'auto' && state.source !== 'auto')) {
+          chosen = state;
+        }
+      }
+      if (chosen) {
+        next[midi] = chosen;
+      }
+    }
+    setActiveKeys(next);
+  }, []);
+
+  const setKeyHeld = useCallback(
+    (
+      midi: number,
+      sourceTag: string,
+      sourceType: ActiveKeyState['source'],
+      velocity: number,
+      hand?: Hand
+    ) => {
+      if (midi < MIDI_MIN || midi > MIDI_MAX) return;
+      let sourceMap = heldSourcesRef.current.get(midi);
+      if (!sourceMap) {
+        sourceMap = new Map<string, ActiveKeyState>();
+        heldSourcesRef.current.set(midi, sourceMap);
+      }
+      sourceMap.set(sourceTag, {
+        midi,
+        velocity,
+        source: sourceType,
+        hand: hand ?? (midi < 60 ? 'left' : 'right'),
+        startedAt: performance.now(),
+      });
+      rebuildActiveKeys();
+      bridgeRef.current?.mirrorNoteOn(midi);
+    },
+    [rebuildActiveKeys]
+  );
+
+  const releaseKeyHeld = useCallback(
+    (midi: number, sourceTag: string) => {
+      const sourceMap = heldSourcesRef.current.get(midi);
+      if (!sourceMap || !sourceMap.has(sourceTag)) return;
+      sourceMap.delete(sourceTag);
+      if (sourceMap.size === 0) {
+        heldSourcesRef.current.delete(midi);
+        bridgeRef.current?.mirrorNoteOff(midi);
+      }
+      rebuildActiveKeys();
+    },
+    [rebuildActiveKeys]
+  );
+
+  const clearAllHeldKeys = useCallback(
+    (sourceFilter?: string) => {
+      if (!sourceFilter) {
+        heldSourcesRef.current.clear();
+        bridgeRef.current?.clearMirroredNotes();
+        setActiveKeys({});
+        return;
+      }
+      let changed = false;
+      for (const [midi, sourceMap] of Array.from(heldSourcesRef.current.entries())) {
+        if (sourceMap.delete(sourceFilter)) {
+          changed = true;
+          if (sourceMap.size === 0) {
+            heldSourcesRef.current.delete(midi);
+            bridgeRef.current?.mirrorNoteOff(midi);
+          }
+        }
+      }
+      if (changed) {
+        rebuildActiveKeys();
+      }
+    },
+    [rebuildActiveKeys]
+  );
+
+  const syncSnapshotNow = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const snap = engine.getSnapshot();
+    currentTimeRef.current = snap.currentTime;
+    setSnapshot(snap);
+    setActiveLyric(engine.getActiveLyric());
+    const nextUpcoming = engine.getUpcomingMidis(0.45);
+    setUpcomingMidis((prev) => (shallowEqualHandMap(prev, nextUpcoming) ? prev : nextUpcoming));
+  }, []);
+
+  // Unified user note trigger (mouse/touch, PC keyboard, Web MIDI, Paper Piano WS)
+  const triggerUserNoteOn = useCallback(
+    (midi: number, velocity: number, source: 'user' | 'paper' | 'midi', channelTag: string) => {
+      if (midi < MIDI_MIN || midi > MIDI_MAX) return;
+      void pianoSynth.ensureResumed();
+      pianoSynth.noteOn(midi, velocity, channelTag);
+
+      const hand: Hand = midi < 60 ? 'left' : 'right';
+      setKeyHeld(midi, channelTag, source, velocity, hand);
+
+      // Push rising note bar in Freeplay mode
+      if (playModeRef.current === 'freeplay') {
+        const nowMs = performance.now();
+        const barKey = `${channelTag}:${midi}`;
+        const prevBar = activeFreeplayByKeyRef.current.get(barKey);
+        if (prevBar && prevBar.endedAt === null) {
+          prevBar.endedAt = nowMs;
+        }
+        const newBar: FreeplayNoteBar = {
+          id: freeplayBarIdRef.current++,
+          midi,
+          startedAt: nowMs,
+          endedAt: null,
+          hand,
+        };
+        activeFreeplayByKeyRef.current.set(barKey, newBar);
+        // Prune bars finished > 6.5s ago to keep memory bounded
+        const cutoff = nowMs - 6500;
+        freeplayNotesRef.current = [
+          ...freeplayNotesRef.current.filter((b) => b.endedAt === null || b.endedAt > cutoff),
+          newBar,
+        ];
+      }
+
+      const engine = engineRef.current;
+      if (engine) {
+        engine.handleUserNoteOn(midi, velocity);
+        syncSnapshotNow();
+      }
+    },
+    [setKeyHeld, syncSnapshotNow]
+  );
+
+  const triggerUserNoteOff = useCallback(
+    (midi: number, channelTag: string) => {
+      if (midi < MIDI_MIN || midi > MIDI_MAX) return;
+      pianoSynth.noteOff(midi, channelTag);
+      releaseKeyHeld(midi, channelTag);
+
+      const barKey = `${channelTag}:${midi}`;
+      const activeBar = activeFreeplayByKeyRef.current.get(barKey);
+      if (activeBar && activeBar.endedAt === null) {
+        activeBar.endedAt = performance.now();
+        activeFreeplayByKeyRef.current.delete(barKey);
+      }
+
+      engineRef.current?.handleUserNoteOff(midi);
+    },
+    [releaseKeyHeld]
+  );
+
+  // Wire PlaybackEngine callbacks once
+  useEffect(() => {
+    const engine = engineRef.current!;
+    engine.setCallbacks({
+      onAutoNoteOn: (note) => {
+        pianoSynth.noteOn(note.midi, note.velocity, 'auto');
+        setKeyHeld(note.midi, 'auto', 'auto', note.velocity, note.hand);
+      },
+      onAutoNoteOff: (note) => {
+        pianoSynth.noteOff(note.midi, 'auto');
+        releaseKeyHeld(note.midi, 'auto');
+      },
+      onHitFeedback: (fb) => {
+        // Normalize timestamp to Date.now() so StageOverlay TTL animation aligns cleanly
+        const normalized: HitFeedback = {
+          ...fb,
+          timestamp: Date.now(),
+        };
+        setHitFeedbacks((prev) => [...prev.slice(-14), normalized]);
+      },
+      onMetronomeTick: (accent) => {
+        pianoSynth.playMetronomeTick(accent);
+      },
+      onSongComplete: () => {
+        clearAllHeldKeys('auto');
+        syncSnapshotNow();
+      },
+    });
+  }, [clearAllHeldKeys, releaseKeyHeld, setKeyHeld, syncSnapshotNow]);
+
+  // Wire PaperPianoBridge + Demo Simulator + Web MIDI API (StrictMode-safe lifecycle)
+  useEffect(() => {
+    const bridge = new PaperPianoBridge(
+      {
+        onNoteOn: (midi, velocity, source) => {
+          triggerUserNoteOn(midi, velocity, source, source);
+        },
+        onNoteOff: (midi, source) => {
+          triggerUserNoteOff(midi, source);
+        },
+        onStatusChange: (nextStatus) => {
+          setPaperStatus(nextStatus);
+        },
+        onMidiDevicesChange: (devices) => {
+          setMidiDevices(devices);
+        },
+      },
+      DEFAULT_PAPER_WS_URL
+    );
+    bridgeRef.current = bridge;
+
+    // Enable Demo Paper-Cam Simulator by default so HACKA_2 A4 status is immediately ready
+    bridge.setSimulated(true);
+    void bridge.initWebMidi();
+
+    return () => {
+      bridge.dispose();
+      if (bridgeRef.current === bridge) {
+        bridgeRef.current = null;
+      }
+    };
+  }, [triggerUserNoteOn, triggerUserNoteOff]);
+
+  // Master 60fps requestAnimationFrame loop driving PlaybackEngine
+  useEffect(() => {
+    let rafId = 0;
+    let lastFrameMs = performance.now();
+    let lastUiSyncMs = 0;
+    let lastSyncedSnap = engineRef.current!.getSnapshot();
+    let lastLyric: string | null = engineRef.current!.getActiveLyric();
+
+    const tick = (nowMs: number) => {
+      const dtSec = Math.min(0.1, Math.max(0, (nowMs - lastFrameMs) / 1000));
+      lastFrameMs = nowMs;
+
+      const engine = engineRef.current!;
+      engine.update(dtSec);
+
+      const snap = engine.getSnapshot();
+      currentTimeRef.current = snap.currentTime;
+
+      const stateChanged =
+        snap.isPlaying !== lastSyncedSnap.isPlaying ||
+        snap.isWaitingForInput !== lastSyncedSnap.isWaitingForInput ||
+        snap.playMode !== lastSyncedSnap.playMode ||
+        snap.stats.score !== lastSyncedSnap.stats.score ||
+        snap.stats.miss !== lastSyncedSnap.stats.miss ||
+        !sameNumberArray(snap.waitingMidis, lastSyncedSnap.waitingMidis);
+
+      const timeTickDue = nowMs - lastUiSyncMs >= 65 && Math.abs(snap.currentTime - lastSyncedSnap.currentTime) > 0.004;
+
+      if (stateChanged || timeTickDue) {
+        lastUiSyncMs = nowMs;
+        lastSyncedSnap = snap;
+        setSnapshot(snap);
+
+        const nextUpcoming = engine.getUpcomingMidis(0.45);
+        setUpcomingMidis((prev) =>
+          shallowEqualHandMap(prev, nextUpcoming) ? prev : nextUpcoming
+        );
+
+        const nextLyric = engine.getActiveLyric();
+        if (nextLyric !== lastLyric) {
+          lastLyric = nextLyric;
+          setActiveLyric(nextLyric);
+        }
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  // Transport & control handlers
+  const handleTogglePlay = useCallback(() => {
+    void pianoSynth.ensureResumed();
+    const engine = engineRef.current!;
+    const current = engine.getSnapshot();
+    if (current.playMode === 'freeplay') {
+      engine.setPlayMode('watch');
+      engine.setPlaying(true);
+    } else {
+      const nextPlaying = !current.isPlaying;
+      if (!nextPlaying) {
+        pianoSynth.stopAll();
+        clearAllHeldKeys('auto');
+      }
+      engine.setPlaying(nextPlaying);
+    }
+    syncSnapshotNow();
+  }, [clearAllHeldKeys, syncSnapshotNow]);
+
+  const handleRestart = useCallback(() => {
+    void pianoSynth.ensureResumed();
+    const engine = engineRef.current!;
+    const wasPlaying = engine.getSnapshot().isPlaying;
+    pianoSynth.stopAll();
+    clearAllHeldKeys('auto');
+    setHitFeedbacks([]);
+    engine.restart();
+    if (wasPlaying && engine.getSnapshot().playMode !== 'freeplay') {
+      engine.setPlaying(true);
+    }
+    syncSnapshotNow();
+  }, [clearAllHeldKeys, syncSnapshotNow]);
+
+  const handleSeek = useCallback(
+    (timeSec: number) => {
+      clearAllHeldKeys('auto');
+      engineRef.current!.seek(timeSec);
+      syncSnapshotNow();
+    },
+    [clearAllHeldKeys, syncSnapshotNow]
+  );
+
+  const handleTempoChange = useCallback(
+    (scale: number) => {
+      engineRef.current!.setTempoScale(scale);
+      syncSnapshotNow();
+    },
+    [syncSnapshotNow]
+  );
+
+  const handleSetLoopA = useCallback(() => {
+    const engine = engineRef.current!;
+    const snap = engine.getSnapshot();
+    const start = snap.currentTime;
+    const end = snap.loopEnd !== null && snap.loopEnd > start + 0.35 ? snap.loopEnd : null;
+    engine.setLoop(start, end);
+    syncSnapshotNow();
+  }, [syncSnapshotNow]);
+
+  const handleSetLoopB = useCallback(() => {
+    const engine = engineRef.current!;
+    const snap = engine.getSnapshot();
+    const end = snap.currentTime;
+    const start = snap.loopStart !== null ? snap.loopStart : 0;
+    if (end > start + 0.35) {
+      engine.setLoop(start, end);
+      syncSnapshotNow();
+    }
+  }, [syncSnapshotNow]);
+
+  const handleClearLoop = useCallback(() => {
+    engineRef.current!.setLoop(null, null);
+    syncSnapshotNow();
+  }, [syncSnapshotNow]);
+
+  const handlePlayModeChange = useCallback(
+    (mode: PlayMode) => {
+      void pianoSynth.ensureResumed();
+      const engine = engineRef.current!;
+      pianoSynth.stopAll();
+      clearAllHeldKeys('auto');
+      engine.setPlayMode(mode);
+      if (mode === 'freeplay') {
+        freeplayNotesRef.current = [];
+        activeFreeplayByKeyRef.current.clear();
+      }
+      syncSnapshotNow();
+    },
+    [clearAllHeldKeys, syncSnapshotNow]
+  );
+
+  const handleToggleHand = useCallback(
+    (hand: Hand) => {
+      const engine = engineRef.current!;
+      const cur = engine.getSnapshot().activeHands;
+      const next = { ...cur, [hand]: !cur[hand] };
+      // Keep at least one hand active so user is never left with empty playback accidentally
+      if (!next.left && !next.right) {
+        return;
+      }
+      engine.setActiveHands(next);
+      syncSnapshotNow();
+    },
+    [syncSnapshotNow]
+  );
+
+  const handleSelectSong = useCallback(
+    (song: Song) => {
+      void pianoSynth.ensureResumed();
+      pianoSynth.stopAll();
+      clearAllHeldKeys();
+      setHitFeedbacks([]);
+      setActiveSong(song);
+      engineRef.current!.setSong(song);
+      syncSnapshotNow();
+    },
+    [clearAllHeldKeys, syncSnapshotNow]
+  );
+
+  const handleImportSong = useCallback(
+    (imported: Song) => {
+      setSongs((prev) => [imported, ...prev]);
+      handleSelectSong(imported);
+    },
+    [handleSelectSong]
+  );
+
+  const handleVolumeChange = useCallback((v: number) => {
+    setVolume(v);
+    pianoSynth.setVolume(v);
+  }, []);
+
+  const handleTimbreChange = useCallback((t: TimbreId) => {
+    setTimbre(t);
+    pianoSynth.setTimbre(t);
+  }, []);
+
+  const handleToggleSustain = useCallback(() => {
+    setSustain((prev) => {
+      const next = !prev;
+      pianoSynth.setSustain(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleMetronome = useCallback(() => {
+    setMetronome((prev) => {
+      const next = !prev;
+      engineRef.current!.setMetronome(next);
+      return next;
+    });
+  }, []);
+
+  // PC Keyboard shortcuts (Space = Play/Pause, R = Restart, 25-key PC_KEY_TO_MIDI)
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isEditableTarget(e.target)) return;
+
+      if (e.code === 'Space') {
+        if (!libraryOpenRef.current) {
+          e.preventDefault();
+          if (!e.repeat) {
+            handleTogglePlay();
+          }
+        }
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if (lower === 'r' && !e.repeat && !libraryOpenRef.current) {
+        e.preventDefault();
+        handleRestart();
+        return;
+      }
+
+      const midi = PC_KEY_TO_MIDI[lower];
+      if (midi !== undefined && !e.repeat) {
+        e.preventDefault();
+        if (!heldPcKeysRef.current.has(lower)) {
+          heldPcKeysRef.current.set(lower, midi);
+          triggerUserNoteOn(midi, 0.86, 'user', `pc:${lower}`);
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const lower = e.key.toLowerCase();
+      const midi = heldPcKeysRef.current.get(lower);
+      if (midi !== undefined) {
+        heldPcKeysRef.current.delete(lower);
+        triggerUserNoteOff(midi, `pc:${lower}`);
+      }
+    };
+
+    const onWindowBlur = () => {
+      for (const [lower, midi] of Array.from(heldPcKeysRef.current.entries())) {
+        heldPcKeysRef.current.delete(lower);
+        triggerUserNoteOff(midi, `pc:${lower}`);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [handleRestart, handleTogglePlay, triggerUserNoteOff, triggerUserNoteOn]);
+
+  // Piano keyboard pointer handlers
+  const handleKeyboardDown = useCallback(
+    (midi: number, velocity: number) => {
+      triggerUserNoteOn(midi, velocity, 'user', 'pointer');
+    },
+    [triggerUserNoteOn]
+  );
+
+  const handleKeyboardUp = useCallback(
+    (midi: number) => {
+      triggerUserNoteOff(midi, 'pointer');
+    },
+    [triggerUserNoteOff]
+  );
+
+  // Show fingertip dots on the bottom keyboard when real camera is connected or HUD is open
+  const keyboardPaperFingers =
+    paperHudOpen || (!paperStatus.simulated && paperStatus.state !== 'DISCONNECTED')
+      ? paperStatus.activeFingers
+      : undefined;
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#07090f] text-slate-100">
+      {/* Top Synthesia Transport & Control Bar */}
+      <TopTransportBar
+        song={activeSong}
+        currentTime={snapshot.currentTime}
+        isPlaying={snapshot.isPlaying}
+        tempoScale={snapshot.tempoScale}
+        loopStart={snapshot.loopStart}
+        loopEnd={snapshot.loopEnd}
+        playMode={snapshot.playMode}
+        activeHands={snapshot.activeHands}
+        volume={volume}
+        timbre={timbre}
+        sustain={sustain}
+        metronome={metronome}
+        showNoteLabels={showNoteLabels}
+        showFingerNumbers={showFingerNumbers}
+        showPcShortcuts={showPcShortcuts}
+        paperState={paperStatus.state}
+        paperSimulated={paperStatus.simulated}
+        paperHudOpen={paperHudOpen}
+        midiDevices={midiDevices}
+        onOpenSongLibrary={() => setLibraryOpen(true)}
+        onTogglePlay={handleTogglePlay}
+        onRestart={handleRestart}
+        onSeek={handleSeek}
+        onTempoChange={handleTempoChange}
+        onSetLoopA={handleSetLoopA}
+        onSetLoopB={handleSetLoopB}
+        onClearLoop={handleClearLoop}
+        onPlayModeChange={handlePlayModeChange}
+        onToggleHand={handleToggleHand}
+        onVolumeChange={handleVolumeChange}
+        onTimbreChange={handleTimbreChange}
+        onToggleSustain={handleToggleSustain}
+        onToggleMetronome={handleToggleMetronome}
+        onToggleNoteLabels={() => setShowNoteLabels((v) => !v)}
+        onToggleFingerNumbers={() => setShowFingerNumbers((v) => !v)}
+        onTogglePcShortcuts={() => setShowPcShortcuts((v) => !v)}
+        onTogglePaperHud={() => setPaperHudOpen((v) => !v)}
+      />
+
+      {/* Main Falling-Notes Synthesia Stage (1:1 horizontal alignment with keyboard below) */}
+      <main className="relative min-h-0 w-full flex-1 overflow-hidden">
+        <FallingNotesCanvas
+          song={activeSong}
+          currentTimeRef={currentTimeRef}
+          isPlaying={snapshot.isPlaying}
+          playMode={snapshot.playMode}
+          activeHands={snapshot.activeHands}
+          activeKeys={activeKeys}
+          waitingMidis={snapshot.waitingMidis}
+          hitFeedbacks={hitFeedbacks}
+          showNoteLabels={showNoteLabels}
+          showFingerNumbers={showFingerNumbers}
+          lookaheadSeconds={3.2}
+          loopStart={snapshot.loopStart}
+          loopEnd={snapshot.loopEnd}
+          freeplayNotesRef={freeplayNotesRef}
+        />
+
+        <StageOverlay
+          playMode={snapshot.playMode}
+          isWaitingForInput={snapshot.isWaitingForInput}
+          waitingMidis={snapshot.waitingMidis}
+          stats={snapshot.stats}
+          hitFeedbacks={hitFeedbacks}
+          songTitle={activeSong.title}
+          isPlaying={snapshot.isPlaying}
+          onStartPlay={handleTogglePlay}
+        />
+
+        {/* Subtle HACKA_2 Guided Lyric Phrase Cue (top-center when playing, clear of bottom Wait pill) */}
+        {activeSong.source === 'hacka2' &&
+          activeLyric &&
+          snapshot.isPlaying &&
+          snapshot.playMode !== 'freeplay' && (
+            <div className="pointer-events-none absolute inset-x-0 top-3.5 z-20 flex justify-center px-4">
+              <div className="rounded-full border border-emerald-400/30 bg-[#091121]/82 px-4 py-1 text-xs font-medium tracking-wide text-emerald-200 shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md">
+                ♪ {activeLyric}
+              </div>
+            </div>
+          )}
+
+        {/* Dockable Paper Piano A4 Vision PiP HUD */}
+        <PaperCamHud
+          open={paperHudOpen}
+          status={paperStatus}
+          activeKeys={activeKeys}
+          waitingMidis={snapshot.waitingMidis}
+          onClose={() => setPaperHudOpen(false)}
+          onConnect={(url) => bridgeRef.current?.connect(url)}
+          onDisconnect={() => bridgeRef.current?.disconnect()}
+          onToggleSimulated={(enabled) => bridgeRef.current?.setSimulated(enabled)}
+          onToggleDarkBoost={(enabled) => bridgeRef.current?.setDarkModeBoost(enabled)}
+        />
+      </main>
+
+      {/* Bottom 25-Key F3–F5 A4 Piano Keyboard (exact 1:1 width with FallingNotesCanvas) */}
+      <footer className="relative h-[25vh] min-h-[156px] max-h-[228px] w-full shrink-0 border-t border-white/10 bg-[#06080f]">
+        <PianoKeyboard
+          activeKeys={activeKeys}
+          waitingMidis={snapshot.waitingMidis}
+          upcomingMidis={upcomingMidis}
+          paperFingers={keyboardPaperFingers}
+          showNoteLabels={showNoteLabels}
+          showPcShortcuts={showPcShortcuts}
+          onKeyDown={handleKeyboardDown}
+          onKeyUp={handleKeyboardUp}
+        />
+      </footer>
+
+      {/* Slide-Over Song Library & MIDI Import Drawer */}
+      <SongLibraryDrawer
+        open={libraryOpen}
+        songs={songs}
+        activeSongId={activeSong.id}
+        onClose={() => setLibraryOpen(false)}
+        onSelectSong={handleSelectSong}
+        onImportSong={handleImportSong}
+      />
+    </div>
+  );
+};
+
+export default App;
