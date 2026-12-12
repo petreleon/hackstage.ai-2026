@@ -307,7 +307,11 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                     : 'bg-slate-400'
             }`}
           />
-          {status.state}
+          {status.simulated && !isBrowserActive ? (
+            'DEMO SIM'
+          ) : (
+            status.state
+          )}
         </span>
 
         <span
@@ -400,6 +404,23 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 }`}
               />
             ) : null}
+
+            {/* Prominent Centered CTA Overlay when Camera is not running yet */}
+            {!hasLiveVideoFeed && !status.browserLoading && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[#060a14]/55 px-4 text-center backdrop-blur-[2px]">
+                <button
+                  type="button"
+                  onClick={onStartBrowserAi}
+                  className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-emerald-400 to-sky-400 px-4 py-2 text-xs font-bold tracking-wide text-slate-950 shadow-[0_0_24px_rgba(52,211,153,0.45)] transition hover:scale-[1.02] hover:brightness-110"
+                >
+                  <Camera className="h-4 w-4" />
+                  <span>Pornește Camera Web</span>
+                </button>
+                <span className="font-mono text-[9.5px] text-slate-200/85">
+                  AI 100% în browser · fără Python
+                </span>
+              </div>
+            )}
 
             {/* Browser AI Model / Camera Loading Overlay */}
             {isBrowserMode && status.browserLoading && (
@@ -867,7 +888,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 title="Start 100% client-side LiteRT WASM Browser AI (0 Python required)"
               >
                 <Camera className="h-3 w-3 text-emerald-300" />
-                <span>Browser AI</span>
+                <span>Pornește Camera</span>
               </button>
             )}
           </div>

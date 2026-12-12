@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Gauge,
   ListMusic,
+  Loader2,
   Minus,
   Music,
   Pause,
@@ -37,6 +38,8 @@ export interface TopTransportBarProps {
   paperState: PaperLockState;
   paperSimulated: boolean;
   paperHudOpen: boolean;
+  browserCameraActive: boolean;
+  browserCameraLoading: boolean;
   paperKeysLocked?: number;
   paperTotalKeys?: number;
   paperIsBent?: boolean;
@@ -59,6 +62,8 @@ export interface TopTransportBarProps {
   onToggleFingerNumbers: () => void;
   onTogglePcShortcuts: () => void;
   onTogglePaperHud: () => void;
+  onStartBrowserAi: () => void;
+  onStopBrowserAi: () => void;
   onExitProject: () => void;
 }
 
@@ -91,8 +96,10 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   showFingerNumbers,
   showPcShortcuts,
   paperState,
-  paperSimulated,
+  paperSimulated: _paperSimulated,
   paperHudOpen,
+  browserCameraActive,
+  browserCameraLoading,
   paperKeysLocked = 0,
   paperTotalKeys = 25,
   paperIsBent = false,
@@ -115,6 +122,8 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onToggleFingerNumbers,
   onTogglePcShortcuts,
   onTogglePaperHud,
+  onStartBrowserAi,
+  onStopBrowserAi,
   onExitProject,
 }) => {
   const [tempoPopoverOpen, setTempoPopoverOpen] = useState(false);
@@ -244,8 +253,49 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
           </button>
         </div>
 
-        {/* CENTER: Transport Cluster + Compact Tempo Pill + Mode Selector (strictly shrink-0) */}
+        {/* CENTER: Primary Camera Web + Transport Cluster + Compact Tempo Pill + Practice Badge (strictly shrink-0) */}
         <div className="flex shrink-0 items-center gap-1.5">
+          {/* Primary #1 Option: Camera Web (Browser AI) */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              if (browserCameraActive) {
+                onStopBrowserAi();
+              } else {
+                onStartBrowserAi();
+              }
+            }}
+            className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 text-xs font-semibold tracking-wide transition ${
+              browserCameraLoading
+                ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-100'
+                : browserCameraActive
+                  ? 'border border-emerald-400/60 bg-emerald-500/20 text-emerald-100 shadow-[0_0_16px_rgba(52,211,153,0.3)] hover:bg-emerald-500/30'
+                  : 'bg-gradient-to-r from-emerald-400 to-sky-400 text-slate-950 shadow-[0_0_18px_rgba(52,211,153,0.42)] hover:brightness-110'
+            }`}
+            title={
+              browserCameraActive
+                ? 'Camera web activă — click pentru a opri'
+                : 'Pornește camera web (AI 100% în browser)'
+            }
+            aria-label={browserCameraActive ? 'Oprește camera web' : 'Pornește camera web'}
+          >
+            {browserCameraLoading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+            ) : browserCameraActive ? (
+              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.95)]" />
+            ) : (
+              <Camera className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {browserCameraLoading
+                ? 'Camera…'
+                : browserCameraActive
+                  ? 'Camera LIVE'
+                  : 'Camera Web'}
+            </span>
+          </button>
+
           {/* Restart */}
           <button
             type="button"
@@ -598,7 +648,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               }`}
             />
             <Camera className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-            <span>{paperSimulated ? 'Paper Sim' : 'Paper Cam'}</span>
+            <span>Cam HUD</span>
             {paperRecording ? (
               <span className="rounded bg-rose-500/30 px-1.5 py-0.5 font-mono text-[9px] font-bold tracking-wider text-rose-100 ring-1 ring-rose-400/60">
                 REC

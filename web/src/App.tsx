@@ -757,6 +757,12 @@ export const App: React.FC = () => {
       ? paperStatus.activeFingers
       : undefined;
 
+  const isBrowserMode =
+    paperStatus.sourceMode === 'browser' || paperStatus.engineMode === 'browser';
+  const browserCameraLoading = isBrowserMode && Boolean(paperStatus.browserLoading);
+  const browserCameraActive =
+    isBrowserMode && (paperStatus.state !== 'DISCONNECTED' || Boolean(paperStatus.browserLoading));
+
   return (
     <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#07090f] text-slate-100">
       {/* Top Synthesia Transport & Control Bar */}
@@ -778,6 +784,8 @@ export const App: React.FC = () => {
         paperState={paperStatus.state}
         paperSimulated={paperStatus.simulated}
         paperHudOpen={paperHudOpen}
+        browserCameraActive={browserCameraActive}
+        browserCameraLoading={browserCameraLoading}
         paperKeysLocked={paperStatus.keysLocked}
         paperTotalKeys={paperStatus.totalKeys}
         paperIsBent={paperStatus.isBent}
@@ -800,6 +808,8 @@ export const App: React.FC = () => {
         onToggleFingerNumbers={() => setShowFingerNumbers((v) => !v)}
         onTogglePcShortcuts={() => setShowPcShortcuts((v) => !v)}
         onTogglePaperHud={() => setPaperHudOpen((v) => !v)}
+        onStartBrowserAi={handleStartBrowserAi}
+        onStopBrowserAi={handleStopBrowserAi}
         onExitProject={handleExitProject}
       />
 
