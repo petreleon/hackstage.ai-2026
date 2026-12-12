@@ -1,14 +1,14 @@
 {
-  "version": "BentContactShadowNet-v3.0-colab-a100",
-  "architecture": "BentContactShadowNet-v3.0",
+  "version": "BentContactShadowNet-v3.1-colab-a100",
+  "architecture": "BentContactShadowNet-v3.1",
   "params": 314626,
   "device": "NVIDIA A100-SXM4-40GB",
   "tf_device": "/GPU:0",
   "tf_version": "2.21.0",
-  "trained_at_utc": "2026-12-12T22:14:59Z",
-  "train_wall_seconds": 648.12,
-  "total_wall_seconds": 954.42,
-  "best_epoch": 16,
+  "trained_at_utc": "2026-12-12T22:45:09Z",
+  "train_wall_seconds": 648.8,
+  "total_wall_seconds": 701.77,
+  "best_epoch": 11,
   "ema_used": true,
   "epochs": 40,
   "dataset_source": "/content/drive/MyDrive/piano_v8/real_train_v80.npz",
@@ -33,15 +33,15 @@
   "val_samples_flat": 1020,
   "val_samples_arch": 1020,
   "val_samples_stage_blue": 745,
-  "temperature": 0.45,
-  "logit_bias": -0.1,
-  "threshold": 0.485,
-  "temperature_white": 0.45,
-  "logit_bias_white": -0.25,
-  "threshold_white": 0.41,
-  "temperature_black": 0.45,
-  "logit_bias_black": 0.3,
-  "threshold_black": 0.525,
+  "temperature": 0.28,
+  "logit_bias": 0.15,
+  "threshold": 0.66,
+  "temperature_white": 0.28,
+  "logit_bias_white": 0.1,
+  "threshold_white": 0.62,
+  "temperature_black": 0.36,
+  "logit_bias_black": 0.35,
+  "threshold_black": 0.615,
   "dark_key_phys_threshold": 0.5,
   "channel_names": [
     "r_norm",
@@ -74,79 +74,79 @@
   ],
   "val_metrics": {
     "combined_flat_and_arch": {
-      "auroc": 0.9958,
-      "f1": 0.9282,
-      "precision": 0.9065,
-      "recall": 0.951,
-      "hover_fpr": 0.0245,
-      "accuracy": 0.9706
+      "auroc": 0.9948,
+      "f1": 0.9227,
+      "precision": 0.9238,
+      "recall": 0.9216,
+      "hover_fpr": 0.019,
+      "accuracy": 0.9691
     },
     "flat": {
-      "auroc": 0.9943,
-      "f1": 0.9147,
-      "precision": 0.8853,
-      "recall": 0.9461,
-      "hover_fpr": 0.0306,
-      "accuracy": 0.9647
+      "auroc": 0.9951,
+      "f1": 0.9291,
+      "precision": 0.9268,
+      "recall": 0.9314,
+      "hover_fpr": 0.0184,
+      "accuracy": 0.9716
     },
     "bent_arch": {
-      "auroc": 0.9974,
-      "f1": 0.942,
-      "precision": 0.9286,
-      "recall": 0.9559,
-      "hover_fpr": 0.0184,
-      "accuracy": 0.9765
+      "auroc": 0.9946,
+      "f1": 0.9163,
+      "precision": 0.9208,
+      "recall": 0.9118,
+      "hover_fpr": 0.0196,
+      "accuracy": 0.9667
     },
     "int8_flat": {
       "auroc": 0.9946,
-      "f1": 0.9151,
-      "precision": 0.8818,
-      "recall": 0.951,
-      "hover_fpr": 0.0319,
-      "accuracy": 0.9647
+      "f1": 0.9181,
+      "precision": 0.9296,
+      "recall": 0.9069,
+      "hover_fpr": 0.0172,
+      "accuracy": 0.9676
     },
     "int8_bent_arch": {
-      "auroc": 0.9976,
-      "f1": 0.9372,
-      "precision": 0.9238,
-      "recall": 0.951,
+      "auroc": 0.994,
+      "f1": 0.9082,
+      "precision": 0.9196,
+      "recall": 0.8971,
       "hover_fpr": 0.0196,
-      "accuracy": 0.9745
+      "accuracy": 0.9637
     },
     "stage_blue": {
-      "auroc": 0.8975,
-      "f1": 0.7161,
-      "precision": 0.7655,
-      "recall": 0.6727,
-      "hover_fpr": 0.0586,
-      "accuracy": 0.8819
+      "auroc": 0.9148,
+      "f1": 0.8063,
+      "precision": 0.8467,
+      "recall": 0.7697,
+      "hover_fpr": 0.0397,
+      "accuracy": 0.9181
     },
     "stage_blue_int8": {
-      "auroc": 0.8976,
-      "f1": 0.7097,
-      "precision": 0.7586,
-      "recall": 0.6667,
-      "hover_fpr": 0.0603,
-      "accuracy": 0.8792
+      "auroc": 0.9113,
+      "f1": 0.7759,
+      "precision": 0.8657,
+      "recall": 0.703,
+      "hover_fpr": 0.031,
+      "accuracy": 0.9101
     },
     "white_keys": {
-      "auroc": 0.9802,
-      "f1": 0.8653,
-      "precision": 0.8457,
-      "recall": 0.8858,
-      "hover_fpr": 0.0311,
-      "accuracy": 0.9555
+      "auroc": 0.9832,
+      "f1": 0.8979,
+      "precision": 0.9017,
+      "recall": 0.8942,
+      "hover_fpr": 0.0188,
+      "accuracy": 0.9672
     },
     "black_keys": {
-      "auroc": 0.9396,
-      "f1": 0.8808,
-      "precision": 0.9188,
-      "recall": 0.8458,
-      "hover_fpr": 0.0462,
-      "accuracy": 0.9125
+      "auroc": 0.9518,
+      "f1": 0.8771,
+      "precision": 0.9055,
+      "recall": 0.8505,
+      "hover_fpr": 0.0549,
+      "accuracy": 0.9089
     },
-    "shadow_mask_peak_touch": 0.0015,
-    "shadow_mask_peak_hover": 0.0002
+    "shadow_mask_peak_touch": 0.5741,
+    "shadow_mask_peak_hover": 0.1697
   },
   "export": {
     "fp32_bytes": 1284384,

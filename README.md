@@ -10,7 +10,7 @@
 
 [![Play Live Now](https://img.shields.io/badge/▶_TRY_LIVE_STUDIO-papersynthesia.vercel.app-10b981?style=for-the-badge&logo=vercel&logoColor=white)](https://papersynthesia.vercel.app)
 [![100% Browser AI](https://img.shields.io/badge/AI_Engine-100%25_Browser_LiteRT.js_WASM-38bdf8?style=for-the-badge&logo=webassembly&logoColor=white)](#under-the-hood-technical-architecture--verified-benchmarks)
-[![Bent-Paper AUROC](https://img.shields.io/badge/Bent_Paper_AUROC-0.9820-8b5cf6?style=for-the-badge)](#verified-model--live-benchmarks)
+[![Bent-Paper AUROC](https://img.shields.io/badge/Bent_Paper_AUROC-0.9946-8b5cf6?style=for-the-badge)](#verified-model--live-benchmarks)
 
 **[Launch PaperSynthesia Live → `papersynthesia.vercel.app`](https://papersynthesia.vercel.app)**
 
@@ -46,7 +46,7 @@ Nobody keeps a paper ad — **everybody keeps an instrument**. Placing the ad on
 No NFC tags, no capacitive foil, no speakers, no cables. Just **standard ink on folded paper**. Because all computer vision and audio synthesis run **100% client-side in WebAssembly**, serving 10 users or 100,000 printed covers adds virtually zero backend compute cost.
 
 ### 3. Engineered Specifically for Folded & Creased Paper
-When you open a folded cover or booklet on a desk, **the paper never lies flat** — it always has a center crease, arch, or edge curl. That's the exact reason we built our **25-key deformable mesh tracker** and **`BentContactShadowNet v2.2`** (`0.9820` AUROC on bent/arched sheets), keeping every key locked and separating real finger presses from hovers even across folded paper.
+When you open a folded cover or booklet on a desk, **the paper never lies flat** — it always has a center crease, arch, or edge curl. That's the exact reason we built our **25-key deformable mesh tracker** and **`BentContactShadowNet v3.1`** (`0.9946` AUROC on bent/arched sheets), keeping every key locked and separating real finger presses from hovers even across folded paper.
 
 ### 4. Built-In Viral Content Loop
 Every cover invites people to film themselves playing a trending melody on a piece of paper. The web app includes one-click **client-side `.webm` video recording**, and the repo ships [`backend/viral_video_template.py`](backend/viral_video_template.py) to export split-screen **Synthesia + PiP** clips ready for TikTok, Reels, and Shorts.
@@ -97,7 +97,7 @@ flowchart LR
     RECT --> SFN["SheetFingerNet v7.2 (LiteRT WASM -> 96x128x9 Grid)"]
     KEYS --> CROP["Physics Shadow Crop (64x64x8 + 6 Scalars)"]
     SFN --> CROP
-    CROP --> SHADOW["BentContactShadowNet v2.2 (LiteRT WASM -> Contact Prob)"]
+    CROP --> SHADOW["BentContactShadowNet v3.1 (LiteRT WASM -> Contact Prob)"]
     KEYS --> HIT["Individual Key Hit-Test (mapPointPx)"]
     SFN --> HIT
     SHADOW --> ENGINE["Practice PlaybackEngine + WebPianoSynth"]
@@ -106,14 +106,14 @@ flowchart LR
 ```
 
 ### Solving Folded-Paper Touch vs. Hover
-Around every fingertip predicted by `SheetFingerNet v7.2`, [`contactShadowFeatures.ts`](web/src/vision/contactShadowFeatures.ts) fits a 2nd-order local illumination surface `I_quad(x, y)` to factor out folded-paper shading gradients and stage lighting casts, producing an **8-channel `64×64` contact-shadow crop** plus **6 physics descriptors** for **`BentContactShadowNet v2.2`**.
+Around every fingertip predicted by `SheetFingerNet v7.2`, [`contactShadowFeatures.ts`](web/src/vision/contactShadowFeatures.ts) fits a 2nd-order local illumination surface `I_quad(x, y)` to factor out folded-paper shading gradients and stage lighting casts, producing an **8-channel `64×64` contact-shadow crop** plus **6 physics descriptors** for **`BentContactShadowNet v3.1`** (multi-scale SE attention + physics-guided FiLM conditioning).
 
 ### Verified Model & Live Benchmarks
 
 | Component | Specs & Dataset | Verified Performance |
 | --- | --- | --- |
 | **`SheetFingerNet v7.2`** | `233,457` params · `931 KB` TFLite (`256×192×3 → 96×128×9`, `soft_3x3_decode`) | `0.0%` bare-paper false-positive rate · `2.50 px` mean tip error · `6.35 ms` median inference |
-| **`BentContactShadowNet v2.2`** | `195,202` params · `780 KB` FP32 / `286 KB` INT8 (Colab A100, `15,844` real samples) | **Flat + Arch:** `0.9806` AUROC (`93.58%` acc, `3.62%` hover FPR)<br>**Bent-Arch:** `0.9820` AUROC (`94.12%` acc, `3.31%` hover FPR)<br>**Unseen Blue Stage:** `0.9108` AUROC<br>**White / Black Keys:** `0.9697` / `0.9622` AUROC |
+| **`BentContactShadowNet v3.1`** | `314,626` params · `1.22 MB` FP32 / `482 KB` INT8 (Colab A100, `14,302` real samples) | **Flat + Arch:** `0.9948` AUROC (`96.91%` acc, `1.90%` hover FPR)<br>**Bent-Arch:** `0.9946` AUROC (`96.67%` acc, `1.96%` hover FPR)<br>**Unseen Blue Stage:** `0.9148` AUROC (`0.8063` F1, `3.97%` hover FPR)<br>**White / Black Keys:** `0.9832` / `0.9518` AUROC |
 | **Live Session Audit** | [`recordings/session_20261212_163636`](recordings/session_20261212_163636/) (`1,172` frames, `64.77 s`) | **`100.0%` `LOCKED`** (`25/25` keys) across `519` flat + `653` bent frames (up to `32.94 px` warp), `440` triggered note frames |
 
 ---
