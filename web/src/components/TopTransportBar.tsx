@@ -37,6 +37,9 @@ export interface TopTransportBarProps {
   paperState: PaperLockState;
   paperSimulated: boolean;
   paperHudOpen: boolean;
+  paperKeysLocked?: number;
+  paperTotalKeys?: number;
+  paperIsBent?: boolean;
   midiDevices: string[];
   onOpenSongLibrary: () => void;
   onTogglePlay: () => void;
@@ -97,6 +100,9 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   paperState,
   paperSimulated,
   paperHudOpen,
+  paperKeysLocked = 0,
+  paperTotalKeys = 25,
+  paperIsBent = false,
   midiDevices,
   onOpenSongLibrary,
   onTogglePlay,
@@ -657,18 +663,29 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             e.currentTarget.blur();
             onTogglePaperHud();
           }}
-          className={`flex h-9 items-center gap-2 rounded-xl border px-2.5 text-xs font-semibold transition ${
+          className={`flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition ${
             paperHudOpen
               ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 shadow-[0_0_16px_rgba(52,211,153,0.18)]'
               : 'border-white/10 bg-white/[0.04] text-slate-200 hover:border-white/20 hover:bg-white/10'
           }`}
           title="Toggle Paper Piano A4 Vision HUD"
         >
-          <span className={`h-2 w-2 rounded-full ${paperDotClass}`} />
-          <Camera className="h-3.5 w-3.5 text-sky-300" />
+          <span className={`h-2 w-2 shrink-0 rounded-full ${paperDotClass}`} />
+          <Camera className="h-3.5 w-3.5 shrink-0 text-sky-300" />
           <span className="hidden sm:inline">
             {paperSimulated ? 'Paper Sim' : 'Paper Cam'}
           </span>
+          {paperState !== 'DISCONNECTED' && (
+            <span
+              className={`hidden rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ring-1 lg:inline ${
+                paperIsBent
+                  ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
+                  : 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
+              }`}
+            >
+              {paperIsBent ? 'BENT' : `${paperKeysLocked}/${paperTotalKeys}`}
+            </span>
+          )}
         </button>
       </div>
     </header>

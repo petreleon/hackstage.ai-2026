@@ -9,7 +9,11 @@ import { TopTransportBar } from './components/TopTransportBar';
 import { PlaybackEngine } from './engine/playbackEngine';
 import { MIDI_MAX, MIDI_MIN, PC_KEY_TO_MIDI } from './music/pianoLayout';
 import { BUILTIN_SONGS } from './music/songs';
-import { DEFAULT_PAPER_WS_URL, PaperPianoBridge } from './services/paperBridge';
+import {
+  DEFAULT_PAPER_WS_URL,
+  PaperPianoBridge,
+  createInitialSimulatedStatus,
+} from './services/paperBridge';
 import type {
   ActiveKeyState,
   Hand,
@@ -81,16 +85,9 @@ export const App: React.FC = () => {
   // Drawers & overlays
   const [libraryOpen, setLibraryOpen] = useState<boolean>(false);
   const [paperHudOpen, setPaperHudOpen] = useState<boolean>(false);
-  const [paperStatus, setPaperStatus] = useState<PaperStatus>({
-    state: 'LOCKED',
-    fps: 30,
-    dotsVisible: 4,
-    calibrated: true,
-    darkModeBoost: false,
-    wsUrl: DEFAULT_PAPER_WS_URL,
-    simulated: true,
-    activeFingers: [],
-  });
+  const [paperStatus, setPaperStatus] = useState<PaperStatus>(() =>
+    createInitialSimulatedStatus(DEFAULT_PAPER_WS_URL)
+  );
   const [midiDevices, setMidiDevices] = useState<string[]>([]);
 
   // Refs to avoid stale closures in event listeners
@@ -632,6 +629,9 @@ export const App: React.FC = () => {
         paperState={paperStatus.state}
         paperSimulated={paperStatus.simulated}
         paperHudOpen={paperHudOpen}
+        paperKeysLocked={paperStatus.keysLocked}
+        paperTotalKeys={paperStatus.totalKeys}
+        paperIsBent={paperStatus.isBent}
         midiDevices={midiDevices}
         onOpenSongLibrary={() => setLibraryOpen(true)}
         onTogglePlay={handleTogglePlay}
@@ -705,7 +705,7 @@ export const App: React.FC = () => {
           onConnect={(url) => bridgeRef.current?.connect(url)}
           onDisconnect={() => bridgeRef.current?.disconnect()}
           onToggleSimulated={(enabled) => bridgeRef.current?.setSimulated(enabled)}
-          onToggleDarkBoost={(enabled) => bridgeRef.current?.setDarkModeBoost(enabled)}
+          onSendCommand={(action, value) => bridgeRef.current?.sendCommand(action, value)}
         />
       </main>
 

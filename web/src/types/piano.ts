@@ -11,6 +11,25 @@ export type TimbreId = 'grand' | 'warm' | 'bright';
 
 export type PaperLockState = 'DISCONNECTED' | 'SEARCHING' | 'HOLD' | 'LOCKED';
 
+export type PaperBendSim = 'none' | 'arch' | 'crease' | 'wave';
+
+export type PaperSourceMode = 'camera' | 'video' | 'sim';
+
+/** Individually tracked polygon for one of the 25 A4 piano keys (supports bent/curved sheets). */
+export interface TrackedKeyPolygon {
+  midi: number;
+  noteName: string;
+  isBlack: boolean;
+  /** Four polygon corners [x, y] in normalized camera frame coordinates [0..1] (TL, TR, BR, BL). */
+  quadNorm: Array<[number, number]>;
+  /** Per-key tracking confidence in [0, 1]. */
+  confidence: number;
+  /** True when the key is currently occluded by a hand/finger and held via temporal prediction. */
+  occluded: boolean;
+  /** Displacement in pixels from the flat-homography reference position. */
+  deviationPx: number;
+}
+
 /** Normalized keyboard key geometry for exact 1:1 waterfall <-> keyboard alignment. */
 export interface PianoKeyDef {
   midi: number;
@@ -97,6 +116,10 @@ export interface PaperFingerOverlay {
   u: number;
   /** Vertical normalized 4-dot sheet coordinate [0, 1]. */
   v: number;
+  /** Optional horizontal camera frame normalized coordinate [0, 1]. */
+  xNorm?: number;
+  /** Optional vertical camera frame normalized coordinate [0, 1]. */
+  yNorm?: number;
   pressed: boolean;
   midi?: number;
 }
@@ -111,6 +134,24 @@ export interface PaperStatus {
   wsUrl: string;
   simulated: boolean;
   activeFingers: PaperFingerOverlay[];
+  /** Number of individual keys currently locked (out of totalKeys, typically 25). */
+  keysLocked?: number;
+  /** Total expected keys on the compact A4 sheet (25). */
+  totalKeys?: number;
+  /** Root-mean-square per-key deviation in pixels from a flat planar homography. */
+  bendRmsPx?: number;
+  /** Maximum per-key deviation in pixels from a flat planar homography. */
+  bendMaxPx?: number;
+  /** True when non-planar sheet bending/creasing is detected. */
+  isBent?: boolean;
+  /** Live MJPEG stream URL from the Python vision backend (null when offline/simulated). */
+  videoUrl?: string | null;
+  /** Active video/tracking input source mode. */
+  sourceMode?: PaperSourceMode;
+  /** Active synthetic bend deformation test mode. */
+  bendSim?: PaperBendSim;
+  /** Individual polygons for each detected key (up to 25). */
+  trackedKeys?: TrackedKeyPolygon[];
 }
 
 /** Immutable snapshot of PlaybackEngine state synchronized into React UI. */
