@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Power } from 'lucide-react';
 import { pianoSynth } from './audio/pianoSynth';
-import { FallingNotesCanvas, type FreeplayNoteBar } from './components/FallingNotesCanvas';
+import { FallingNotesCanvas } from './components/FallingNotesCanvas';
 import { PaperCamHud } from './components/PaperCamHud';
 import { PianoKeyboard } from './components/PianoKeyboard';
+import { SongCompleteYoutubeModal } from './components/SongCompleteYoutubeModal';
 import { SongLibraryDrawer } from './components/SongLibraryDrawer';
 import { StageOverlay } from './components/StageOverlay';
 import { TopTransportBar } from './components/TopTransportBar';
 import { PlaybackEngine } from './engine/playbackEngine';
 import { MIDI_MAX, MIDI_MIN, PC_KEY_TO_MIDI } from './music/pianoLayout';
-import { BUILTIN_SONGS } from './music/songs';
+import { BUILTIN_SONGS, DEFAULT_COMPLETION_YOUTUBE_ID } from './music/songs';
 import {
   DEFAULT_PAPER_WS_URL,
   PaperPianoBridge,
@@ -22,8 +23,8 @@ import type {
   Hand,
   HitFeedback,
   PaperStatus,
-  PlayMode,
   PlaybackSnapshot,
+  ScoreStats,
   Song,
   TimbreId,
 } from './types/piano';
@@ -64,9 +65,6 @@ export const App: React.FC = () => {
 
   // High-frequency refs read directly inside rAF canvas
   const currentTimeRef = useRef<number>(0);
-  const freeplayNotesRef = useRef<FreeplayNoteBar[]>([]);
-  const freeplayBarIdRef = useRef<number>(1);
-  const activeFreeplayByKeyRef = useRef<Map<string, FreeplayNoteBar>>(new Map());
   const heldSourcesRef = useRef<Map<number, Map<string, ActiveKeyState>>>(new Map());
   const heldPcKeysRef = useRef<Map<string, number>>(new Map());
 
@@ -95,6 +93,11 @@ export const App: React.FC = () => {
     return !(window.innerWidth < 900 || window.innerHeight < 520);
   });
   const [exited, setExited] = useState<boolean>(false);
+  const [completionReward, setCompletionReward] = useState<{
+    songTitle: string;
+    youtubeVideoId: string;
+    stats: ScoreStats;
+  } | null>(null);
   const [paperStatus, setPaperStatus] = useState<PaperStatus>(() =>
     createInitialSimulatedStatus(DEFAULT_PAPER_WS_URL)
   );
@@ -103,8 +106,10 @@ export const App: React.FC = () => {
   // Refs to avoid stale closures in event listeners
   const libraryOpenRef = useRef(libraryOpen);
   libraryOpenRef.current = libraryOpen;
-  const playModeRef = useRef<PlayMode>(snapshot.playMode);
-  playModeRef.current = snapshot.playMode;
+  const activeSongRef = useRef(activeSong);
+  activeSongRef.current = activeSong;
+  const completionRewardRef = useRef(completionReward);
+  completionRewardRef.current = completionReward;
   const exitedRef = useRef(false);
 
   const rebuildActiveKeys = useCallback(() => {
@@ -211,30 +216,6 @@ export const App: React.FC = () => {
       const hand: Hand = midi < 60 ? 'left' : 'right';
       setKeyHeld(midi, channelTag, source, velocity, hand);
 
-      // Push rising note bar in Freeplay mode
-      if (playModeRef.current === 'freeplay') {
-        const nowMs = performance.now();
-        const barKey = `${channelTag}:${midi}`;
-        const prevBar = activeFreeplayByKeyRef.current.get(barKey);
-        if (prevBar && prevBar.endedAt === null) {
-          prevBar.endedAt = nowMs;
-        }
-        const newBar: FreeplayNoteBar = {
-          id: freeplayBarIdRef.current++,
-          midi,
-          startedAt: nowMs,
-          endedAt: null,
-          hand,
-        };
-        activeFreeplayByKeyRef.current.set(barKey, newBar);
-        // Prune bars finished > 6.5s ago to keep memory bounded
-        const cutoff = nowMs - 6500;
-        freeplayNotesRef.current = [
-          ...freeplayNotesRef.current.filter((b) => b.endedAt === null || b.endedAt > cutoff),
-          newBar,
-        ];
-      }
-
       const engine = engineRef.current;
       if (engine) {
         engine.handleUserNoteOn(midi, velocity);
@@ -249,13 +230,6 @@ export const App: React.FC = () => {
       if (midi < MIDI_MIN || midi > MIDI_MAX) return;
       pianoSynth.noteOff(midi, channelTag);
       releaseKeyHeld(midi, channelTag);
-
-      const barKey = `${channelTag}:${midi}`;
-      const activeBar = activeFreeplayByKeyRef.current.get(barKey);
-      if (activeBar && activeBar.endedAt === null) {
-        activeBar.endedAt = performance.now();
-        activeFreeplayByKeyRef.current.delete(barKey);
-      }
 
       engineRef.current?.handleUserNoteOff(midi);
     },
@@ -285,9 +259,15 @@ export const App: React.FC = () => {
       onMetronomeTick: (accent) => {
         pianoSynth.playMetronomeTick(accent);
       },
-      onSongComplete: () => {
+      onSongComplete: (stats) => {
+        pianoSynth.stopAll();
         clearAllHeldKeys('auto');
         syncSnapshotNow();
+        setCompletionReward({
+          songTitle: activeSongRef.current.title,
+          youtubeVideoId: activeSongRef.current.youtubeVideoId ?? DEFAULT_COMPLETION_YOUTUBE_ID,
+          stats,
+        });
       },
     });
   }, [clearAllHeldKeys, releaseKeyHeld, setKeyHeld, syncSnapshotNow]);
@@ -395,7 +375,6 @@ export const App: React.FC = () => {
       const stateChanged =
         snap.isPlaying !== lastSyncedSnap.isPlaying ||
         snap.isWaitingForInput !== lastSyncedSnap.isWaitingForInput ||
-        snap.playMode !== lastSyncedSnap.playMode ||
         snap.stats.score !== lastSyncedSnap.stats.score ||
         snap.stats.miss !== lastSyncedSnap.stats.miss ||
         !sameNumberArray(snap.waitingMidis, lastSyncedSnap.waitingMidis);
@@ -431,38 +410,48 @@ export const App: React.FC = () => {
   // Transport & control handlers
   const handleTogglePlay = useCallback(() => {
     void pianoSynth.ensureResumed();
+    setCompletionReward(null);
     const engine = engineRef.current!;
     const current = engine.getSnapshot();
-    if (current.playMode === 'freeplay') {
-      engine.setPlayMode('watch');
-      engine.setPlaying(true);
-    } else {
-      const nextPlaying = !current.isPlaying;
-      if (!nextPlaying) {
-        pianoSynth.stopAll();
-        clearAllHeldKeys('auto');
-      }
-      engine.setPlaying(nextPlaying);
+    const nextPlaying = !current.isPlaying;
+    if (!nextPlaying) {
+      pianoSynth.stopAll();
+      clearAllHeldKeys('auto');
     }
+    engine.setPlaying(nextPlaying);
     syncSnapshotNow();
   }, [clearAllHeldKeys, syncSnapshotNow]);
 
   const handleRestart = useCallback(() => {
     void pianoSynth.ensureResumed();
+    setCompletionReward(null);
     const engine = engineRef.current!;
     const wasPlaying = engine.getSnapshot().isPlaying;
     pianoSynth.stopAll();
     clearAllHeldKeys('auto');
     setHitFeedbacks([]);
     engine.restart();
-    if (wasPlaying && engine.getSnapshot().playMode !== 'freeplay') {
+    if (wasPlaying) {
       engine.setPlaying(true);
     }
     syncSnapshotNow();
   }, [clearAllHeldKeys, syncSnapshotNow]);
 
+  const handleReplayAfterCompletion = useCallback(() => {
+    void pianoSynth.ensureResumed();
+    setCompletionReward(null);
+    const engine = engineRef.current!;
+    pianoSynth.stopAll();
+    clearAllHeldKeys('auto');
+    setHitFeedbacks([]);
+    engine.restart();
+    engine.setPlaying(true);
+    syncSnapshotNow();
+  }, [clearAllHeldKeys, syncSnapshotNow]);
+
   const handleSeek = useCallback(
     (timeSec: number) => {
+      setCompletionReward(null);
       clearAllHeldKeys('auto');
       engineRef.current!.seek(timeSec);
       syncSnapshotNow();
@@ -503,22 +492,6 @@ export const App: React.FC = () => {
     syncSnapshotNow();
   }, [syncSnapshotNow]);
 
-  const handlePlayModeChange = useCallback(
-    (mode: PlayMode) => {
-      void pianoSynth.ensureResumed();
-      const engine = engineRef.current!;
-      pianoSynth.stopAll();
-      clearAllHeldKeys('auto');
-      engine.setPlayMode(mode);
-      if (mode === 'freeplay') {
-        freeplayNotesRef.current = [];
-        activeFreeplayByKeyRef.current.clear();
-      }
-      syncSnapshotNow();
-    },
-    [clearAllHeldKeys, syncSnapshotNow]
-  );
-
   const handleToggleHand = useCallback(
     (hand: Hand) => {
       const engine = engineRef.current!;
@@ -537,6 +510,7 @@ export const App: React.FC = () => {
   const handleSelectSong = useCallback(
     (song: Song) => {
       void pianoSynth.ensureResumed();
+      setCompletionReward(null);
       pianoSynth.stopAll();
       clearAllHeldKeys();
       setHitFeedbacks([]);
@@ -656,6 +630,7 @@ export const App: React.FC = () => {
   const handleExitProject = useCallback(() => {
     if (exitedRef.current) return;
     exitedRef.current = true;
+    setCompletionReward(null);
 
     pianoSynth.stopAll();
     engineRef.current?.setPlaying(false);
@@ -689,6 +664,12 @@ export const App: React.FC = () => {
       if (exitedRef.current) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isEditableTarget(e.target)) return;
+
+      if (e.key === 'Escape' && completionRewardRef.current) {
+        e.preventDefault();
+        setCompletionReward(null);
+        return;
+      }
 
       const lower = e.key.toLowerCase();
       if (lower === 'q' && !e.repeat) {
@@ -724,6 +705,12 @@ export const App: React.FC = () => {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && completionRewardRef.current) {
+        e.preventDefault();
+        setCompletionReward(null);
+        return;
+      }
+
       const lower = e.key.toLowerCase();
       const midi = heldPcKeysRef.current.get(lower);
       if (midi !== undefined) {
@@ -780,7 +767,6 @@ export const App: React.FC = () => {
         tempoScale={snapshot.tempoScale}
         loopStart={snapshot.loopStart}
         loopEnd={snapshot.loopEnd}
-        playMode={snapshot.playMode}
         activeHands={snapshot.activeHands}
         volume={volume}
         timbre={timbre}
@@ -805,7 +791,6 @@ export const App: React.FC = () => {
         onSetLoopA={handleSetLoopA}
         onSetLoopB={handleSetLoopB}
         onClearLoop={handleClearLoop}
-        onPlayModeChange={handlePlayModeChange}
         onToggleHand={handleToggleHand}
         onVolumeChange={handleVolumeChange}
         onTimbreChange={handleTimbreChange}
@@ -824,7 +809,6 @@ export const App: React.FC = () => {
           song={activeSong}
           currentTimeRef={currentTimeRef}
           isPlaying={snapshot.isPlaying}
-          playMode={snapshot.playMode}
           activeHands={snapshot.activeHands}
           activeKeys={activeKeys}
           waitingMidis={snapshot.waitingMidis}
@@ -834,25 +818,22 @@ export const App: React.FC = () => {
           lookaheadSeconds={3.2}
           loopStart={snapshot.loopStart}
           loopEnd={snapshot.loopEnd}
-          freeplayNotesRef={freeplayNotesRef}
         />
 
         <StageOverlay
-          playMode={snapshot.playMode}
           isWaitingForInput={snapshot.isWaitingForInput}
           waitingMidis={snapshot.waitingMidis}
-          stats={snapshot.stats}
           hitFeedbacks={hitFeedbacks}
           songTitle={activeSong.title}
           isPlaying={snapshot.isPlaying}
+          hideIdleHint={Boolean(completionReward)}
           onStartPlay={handleTogglePlay}
         />
 
         {/* Subtle HACKA_2 Guided Lyric Phrase Cue (top-center, clears right-hand PaperCamHud) */}
         {activeSong.source === 'hacka2' &&
           activeLyric &&
-          snapshot.isPlaying &&
-          snapshot.playMode !== 'freeplay' && (
+          snapshot.isPlaying && (
             <div
               className={`pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center px-4 transition-[padding] duration-200 ${
                 paperHudOpen ? 'pr-[264px] sm:pr-[348px]' : ''
@@ -904,6 +885,16 @@ export const App: React.FC = () => {
         onClose={() => setLibraryOpen(false)}
         onSelectSong={handleSelectSong}
         onImportSong={handleImportSong}
+      />
+
+      {/* YouTube Full-Song Celebration Modal on Song Completion */}
+      <SongCompleteYoutubeModal
+        open={Boolean(completionReward)}
+        songTitle={completionReward?.songTitle ?? activeSong.title}
+        youtubeVideoId={completionReward?.youtubeVideoId ?? DEFAULT_COMPLETION_YOUTUBE_ID}
+        stats={completionReward?.stats ?? snapshot.stats}
+        onReplay={handleReplayAfterCompletion}
+        onClose={() => setCompletionReward(null)}
       />
 
       {/* Full-Screen Studio Exit Overlay when user presses Q or clicks Exit */}

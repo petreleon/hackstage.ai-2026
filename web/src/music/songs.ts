@@ -110,6 +110,8 @@ function finalizeSong(
   };
 }
 
+export const DEFAULT_COMPLETION_YOUTUBE_ID = 'SScnajQ3b8g';
+
 // ============================================================================
 // 1. HACKA_2 Guided Song — "O să strig în gura mare" (Alex Stamate)
 // Strictly single-note (monophonic, 1 key at a time) matching HACKA_2/piano_demo.py
@@ -202,6 +204,7 @@ function buildHacka2GuidedSong(): Song {
       description:
         'Single-note guided demo from HACKA_2 (8 steps: C4 → D4 → E4 → B3, one key at a time).',
       source: 'hacka2',
+      youtubeVideoId: DEFAULT_COMPLETION_YOUTUBE_ID,
     },
     notes
   );

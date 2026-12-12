@@ -17,8 +17,6 @@ export interface PlaybackEngineCallbacks {
   onMetronomeTick?: (accent: boolean) => void;
 }
 
-const PERFECT_WINDOW_SEC = 0.095;
-const GOOD_WINDOW_SEC = 0.21;
 const PRACTICE_CHORD_TOLERANCE_SEC = 0.045;
 const PRACTICE_EARLY_HIT_WINDOW_SEC = 0.22;
 
@@ -40,7 +38,7 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 /**
- * High-precision Synthesia playback, Practice (Wait), Rhythm grading, and Freeplay engine.
+ * High-precision Synthesia Practice (Wait) Mode engine.
  * Driven from requestAnimationFrame via `update(dtSec)`.
  */
 export class PlaybackEngine {
@@ -51,7 +49,7 @@ export class PlaybackEngine {
   public onMetronomeTick?: (accent: boolean) => void;
 
   private song: Song | null = null;
-  private playMode: PlayMode = 'watch';
+  private readonly playMode: PlayMode = 'practice';
   private isPlaying = false;
   private currentTime = 0;
   private tempoScale = 1.0;
@@ -68,7 +66,6 @@ export class PlaybackEngine {
   // Internal per-note tracking sets
   private triggeredAutoIds = new Set<string>();
   private activeAutoNotes = new Map<string, SongNote>();
-  private judgedNoteIds = new Set<string>();
   private satisfiedPracticeIds = new Set<string>();
 
   private lastBeatIndex = -1;
@@ -106,29 +103,7 @@ export class PlaybackEngine {
     return this.song;
   }
 
-  setPlayMode(mode: PlayMode): void {
-    if (this.playMode === mode) {
-      return;
-    }
-    this.releaseAllAutoNotes();
-    this.playMode = mode;
-    this.isWaitingForInput = false;
-    this.waitingMidis = [];
-    this.waitingNoteIds = [];
-
-    if (mode === 'freeplay') {
-      this.isPlaying = false;
-    } else {
-      // Mark past notes up to currentTime cleanly so switching mid-song never floods events
-      this.syncPassedSetsForSeek(this.currentTime);
-    }
-  }
-
   setPlaying(playing: boolean): void {
-    if (this.playMode === 'freeplay') {
-      this.isPlaying = false;
-      return;
-    }
     if (!this.song) {
       this.isPlaying = false;
       return;
@@ -195,7 +170,7 @@ export class PlaybackEngine {
     }
 
     // Re-evaluate waiting notes in practice mode if user muted the waiting hand
-    if (this.playMode === 'practice' && this.isWaitingForInput && this.song) {
+    if (this.isWaitingForInput && this.song) {
       const remaining = this.waitingNoteIds.filter((id) => {
         const note = this.song!.notes.find((n) => n.id === id);
         return (
@@ -218,7 +193,7 @@ export class PlaybackEngine {
   }
 
   update(dtSec: number): void {
-    if (!this.song || !this.isPlaying || this.playMode === 'freeplay') {
+    if (!this.song || !this.isPlaying) {
       return;
     }
 
@@ -232,35 +207,28 @@ export class PlaybackEngine {
     const candidateTime = prevTime + songDt;
 
     // Practice (Wait) Mode: freeze cleanly at the hit line until required active-hand keys are pressed
-    if (this.playMode === 'practice') {
-      if (this.isWaitingForInput) {
-        this.releaseExpiredAutoNotes(this.currentTime);
-        return;
-      }
+    if (this.isWaitingForInput) {
+      this.releaseExpiredAutoNotes(this.currentTime);
+      return;
+    }
 
-      const nextGroup = this.findNextPracticeWaitGroup(prevTime, candidateTime);
-      if (nextGroup) {
-        const targetTime = Math.max(prevTime, nextGroup.groupTime);
-        this.currentTime = targetTime;
-        this.processAutoNotes(prevTime, targetTime);
-        this.processMetronome(targetTime);
-        this.waitingNoteIds = nextGroup.notes.map((n) => n.id);
-        this.waitingMidis = this.extractUniqueMidis(this.waitingNoteIds);
-        this.isWaitingForInput = this.waitingNoteIds.length > 0;
-        return;
-      }
+    const nextGroup = this.findNextPracticeWaitGroup(prevTime, candidateTime);
+    if (nextGroup) {
+      const targetTime = Math.max(prevTime, nextGroup.groupTime);
+      this.currentTime = targetTime;
+      this.processAutoNotes(prevTime, targetTime);
+      this.processMetronome(targetTime);
+      this.waitingNoteIds = nextGroup.notes.map((n) => n.id);
+      this.waitingMidis = this.extractUniqueMidis(this.waitingNoteIds);
+      this.isWaitingForInput = this.waitingNoteIds.length > 0;
+      return;
     }
 
     // Advance playback clock
     this.currentTime = candidateTime;
 
-    // Trigger and release auto-played notes (Watch: enabled hands; Practice/Rhythm: disabled hands)
+    // Trigger and release auto-played notes (disabled accompaniment hand)
     this.processAutoNotes(prevTime, this.currentTime);
-
-    // Rhythm mode: mark unhit active-hand notes past the late window as 'miss'
-    if (this.playMode === 'rhythm') {
-      this.processRhythmMisses(this.currentTime);
-    }
 
     // Metronome click on beat crossings
     this.processMetronome(this.currentTime);
@@ -292,18 +260,10 @@ export class PlaybackEngine {
   }
 
   handleUserNoteOn(midi: number, _velocity = 0.85): void {
-    if (!this.song || this.playMode === 'watch' || this.playMode === 'freeplay') {
+    if (!this.song) {
       return;
     }
-
-    if (this.playMode === 'practice') {
-      this.handlePracticeNoteOn(midi);
-      return;
-    }
-
-    if (this.playMode === 'rhythm') {
-      this.handleRhythmNoteOn(midi);
-    }
+    this.handlePracticeNoteOn(midi);
   }
 
   handleUserNoteOff(_midi: number): void {
@@ -330,7 +290,7 @@ export class PlaybackEngine {
    */
   getUpcomingMidis(windowSec = 0.45): Record<number, Hand> {
     const out: Record<number, Hand> = {};
-    if (!this.song || this.playMode === 'freeplay') {
+    if (!this.song) {
       return out;
     }
     const t0 = this.currentTime - 0.02;
@@ -345,7 +305,7 @@ export class PlaybackEngine {
       if (!this.activeHands[note.hand]) {
         continue;
       }
-      if (this.playMode === 'practice' && this.satisfiedPracticeIds.has(note.id)) {
+      if (this.satisfiedPracticeIds.has(note.id)) {
         continue;
       }
       if (out[note.midi] === undefined) {
@@ -383,14 +343,8 @@ export class PlaybackEngine {
   }
 
   private shouldAutoPlayNote(note: SongNote): boolean {
-    if (this.playMode === 'watch') {
-      return this.activeHands[note.hand];
-    }
-    if (this.playMode === 'practice' || this.playMode === 'rhythm') {
-      // Auto-play the accompaniment hand that the user has toggled OFF
-      return !this.activeHands[note.hand];
-    }
-    return false;
+    // Auto-play the accompaniment hand that the user has toggled OFF
+    return !this.activeHands[note.hand];
   }
 
   private resetProgressState(atTime: number): void {
@@ -401,7 +355,6 @@ export class PlaybackEngine {
     this.completedCurrentRun = false;
     this.triggeredAutoIds.clear();
     this.activeAutoNotes.clear();
-    this.judgedNoteIds.clear();
     this.satisfiedPracticeIds.clear();
     this.syncPassedSetsForSeek(atTime);
     this.lastBeatIndex = this.computeBeatIndex(atTime);
@@ -409,7 +362,6 @@ export class PlaybackEngine {
 
   private syncPassedSetsForSeek(atTime: number): void {
     this.triggeredAutoIds.clear();
-    this.judgedNoteIds.clear();
     this.satisfiedPracticeIds.clear();
     if (!this.song) {
       return;
@@ -418,7 +370,6 @@ export class PlaybackEngine {
     for (const note of this.song.notes) {
       if (note.time < cutoff) {
         this.triggeredAutoIds.add(note.id);
-        this.judgedNoteIds.add(note.id);
         this.satisfiedPracticeIds.add(note.id);
       }
     }
@@ -555,62 +506,6 @@ export class PlaybackEngine {
     }
   }
 
-  private handleRhythmNoteOn(midi: number): void {
-    if (!this.song || !this.isPlaying) {
-      return;
-    }
-    const scale = Math.max(0.5, this.tempoScale);
-    let bestNote: SongNote | null = null;
-    let bestDeltaSec = Infinity;
-
-    for (const note of this.song.notes) {
-      if (!this.isUserControlledHand(note.hand)) {
-        continue;
-      }
-      if (this.judgedNoteIds.has(note.id)) {
-        continue;
-      }
-      if (note.midi !== midi) {
-        continue;
-      }
-      const deltaSec = Math.abs(note.time - this.currentTime) / scale;
-      if (deltaSec <= GOOD_WINDOW_SEC && deltaSec < bestDeltaSec) {
-        bestDeltaSec = deltaSec;
-        bestNote = note;
-      }
-    }
-
-    if (!bestNote) {
-      return;
-    }
-
-    this.judgedNoteIds.add(bestNote.id);
-    const kind: HitFeedback['kind'] = bestDeltaSec <= PERFECT_WINDOW_SEC ? 'perfect' : 'good';
-    this.recordHit(kind, midi);
-  }
-
-  private processRhythmMisses(nowTime: number): void {
-    if (!this.song) {
-      return;
-    }
-    const scale = Math.max(0.5, this.tempoScale);
-    const missCutoff = nowTime - GOOD_WINDOW_SEC * scale;
-
-    for (const note of this.song.notes) {
-      if (note.time >= missCutoff) {
-        break;
-      }
-      if (!this.isUserControlledHand(note.hand)) {
-        continue;
-      }
-      if (this.judgedNoteIds.has(note.id)) {
-        continue;
-      }
-      this.judgedNoteIds.add(note.id);
-      this.recordMiss(note.midi);
-    }
-  }
-
   private recordHit(kind: 'perfect' | 'good', midi: number): void {
     this.stats.streak += 1;
     if (this.stats.streak > this.stats.maxStreak) {
@@ -627,13 +522,6 @@ export class PlaybackEngine {
     }
     this.recomputeAccuracy();
     this.emitHitFeedback(midi, kind);
-  }
-
-  private recordMiss(midi: number): void {
-    this.stats.miss += 1;
-    this.stats.streak = 0;
-    this.recomputeAccuracy();
-    this.emitHitFeedback(midi, 'miss');
   }
 
   private recomputeAccuracy(): void {

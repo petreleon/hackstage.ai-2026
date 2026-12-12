@@ -17,7 +17,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import type { PaperLockState, PlayMode, Song, TimbreId } from '../types/piano';
+import type { PaperLockState, Song, TimbreId } from '../types/piano';
 
 export interface TopTransportBarProps {
   song: Song;
@@ -26,7 +26,6 @@ export interface TopTransportBarProps {
   tempoScale: number;
   loopStart: number | null;
   loopEnd: number | null;
-  playMode: PlayMode;
   activeHands: { left: boolean; right: boolean };
   volume: number;
   timbre: TimbreId;
@@ -51,7 +50,6 @@ export interface TopTransportBarProps {
   onSetLoopA: () => void;
   onSetLoopB: () => void;
   onClearLoop: () => void;
-  onPlayModeChange: (mode: PlayMode) => void;
   onToggleHand: (hand: 'left' | 'right') => void;
   onVolumeChange: (v: number) => void;
   onTimbreChange: (t: TimbreId) => void;
@@ -63,13 +61,6 @@ export interface TopTransportBarProps {
   onTogglePaperHud: () => void;
   onExitProject: () => void;
 }
-
-const MODES: Array<{ id: PlayMode; label: string; hint: string }> = [
-  { id: 'watch', label: 'Watch', hint: 'Auto-play melody & watch notes fall' },
-  { id: 'practice', label: 'Practice', hint: 'Wait mode: pauses until you press target keys' },
-  { id: 'rhythm', label: 'Rhythm', hint: 'Continuous timing with score & streak' },
-  { id: 'freeplay', label: 'Free', hint: 'Free improvisation with rising notes' },
-];
 
 const TIMBRES: Array<{ id: TimbreId; label: string }> = [
   { id: 'grand', label: 'Grand' },
@@ -91,7 +82,6 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   tempoScale,
   loopStart,
   loopEnd,
-  playMode,
   activeHands,
   volume,
   timbre,
@@ -116,7 +106,6 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onSetLoopA,
   onSetLoopB,
   onClearLoop,
-  onPlayModeChange,
   onToggleHand,
   onVolumeChange,
   onTimbreChange,
@@ -375,33 +364,12 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             )}
           </div>
 
-          {/* Mode Segmented Pill */}
+          {/* Practice Mode Badge */}
           <div
-            className="flex shrink-0 items-center rounded-xl border border-white/10 bg-white/[0.04] p-0.5"
-            role="group"
-            aria-label="Play mode"
+            className="flex shrink-0 items-center rounded-xl border border-emerald-400/30 bg-gradient-to-r from-sky-500/20 to-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 ring-1 ring-white/10"
+            title="Practice Wait Mode: pauses until you press target keys"
           >
-            {MODES.map((m) => {
-              const active = playMode === m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onPlayModeChange(m.id);
-                  }}
-                  title={m.hint}
-                  className={`whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                    active
-                      ? 'bg-gradient-to-r from-sky-500/25 to-emerald-500/25 text-white shadow-inner ring-1 ring-white/20'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              );
-            })}
+            Practice
           </div>
         </div>
 

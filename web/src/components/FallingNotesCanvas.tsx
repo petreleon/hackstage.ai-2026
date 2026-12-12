@@ -3,7 +3,6 @@ import type {
   ActiveKeyState,
   Hand,
   HitFeedback,
-  PlayMode,
   Song,
   SongNote,
 } from '../types/piano';
@@ -15,19 +14,10 @@ import {
 } from '../music/pianoLayout';
 import { StageParticleSystem } from './stageParticles';
 
-export interface FreeplayNoteBar {
-  id: number;
-  midi: number;
-  startedAt: number;
-  endedAt: number | null;
-  hand: Hand;
-}
-
 export interface FallingNotesCanvasProps {
   song: Song;
   currentTimeRef: React.MutableRefObject<number>;
   isPlaying: boolean;
-  playMode: PlayMode;
   activeHands: { left: boolean; right: boolean };
   activeKeys: Record<number, ActiveKeyState>;
   waitingMidis: number[];
@@ -37,7 +27,6 @@ export interface FallingNotesCanvasProps {
   lookaheadSeconds?: number;
   loopStart: number | null;
   loopEnd: number | null;
-  freeplayNotesRef: React.MutableRefObject<FreeplayNoteBar[]>;
 }
 
 interface NotePalette {
@@ -280,60 +269,58 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = (props) => 
         ctx.stroke();
       }
 
-      // 4. Scrolling measure & beat grid + A-B Loop band (song modes only)
-      if (p.playMode !== 'freeplay') {
-        const bpm = Math.max(20, p.song.bpm || 100);
-        const beatsPerMeasure = Math.max(1, p.song.timeSignature?.[0] || 4);
-        const beatUnit = Math.max(1, p.song.timeSignature?.[1] || 4);
-        const beatSec = (60 / bpm) * (4 / beatUnit);
+      // 4. Scrolling measure & beat grid + A-B Loop band
+      const bpm = Math.max(20, p.song.bpm || 100);
+      const beatsPerMeasure = Math.max(1, p.song.timeSignature?.[0] || 4);
+      const beatUnit = Math.max(1, p.song.timeSignature?.[1] || 4);
+      const beatSec = (60 / bpm) * (4 / beatUnit);
 
-        const minBeat = Math.max(0, Math.floor((currentTime - 0.4) / beatSec));
-        const maxBeat = Math.ceil((currentTime + lookahead + 0.4) / beatSec);
+      const minBeat = Math.max(0, Math.floor((currentTime - 0.4) / beatSec));
+      const maxBeat = Math.ceil((currentTime + lookahead + 0.4) / beatSec);
 
-        for (let b = minBeat; b <= maxBeat; b++) {
-          const tBeat = b * beatSec;
-          const y = hitY - (tBeat - currentTime) * pxPerSec;
-          if (y < -2 || y > hitY + 2) continue;
+      for (let b = minBeat; b <= maxBeat; b++) {
+        const tBeat = b * beatSec;
+        const y = hitY - (tBeat - currentTime) * pxPerSec;
+        if (y < -2 || y > hitY + 2) continue;
 
-          const isMeasure = b % beatsPerMeasure === 0;
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          ctx.lineTo(width, y);
-          if (isMeasure) {
-            ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
-            ctx.lineWidth = 1;
-          } else {
-            ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
-            ctx.lineWidth = 1;
-          }
-          ctx.stroke();
-
-          if (isMeasure) {
-            const measureNum = Math.floor(b / beatsPerMeasure) + 1;
-            ctx.fillStyle = 'rgba(148, 163, 184, 0.30)';
-            ctx.font = '500 10px "JetBrains Mono", ui-monospace, monospace';
-            ctx.textAlign = 'left';
-            ctx.textBaseline = 'bottom';
-            ctx.fillText(String(measureNum), 8, y - 3);
-          }
+        const isMeasure = b % beatsPerMeasure === 0;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        if (isMeasure) {
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+          ctx.lineWidth = 1;
+        } else {
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
+          ctx.lineWidth = 1;
         }
+        ctx.stroke();
 
-        // A-B Loop Region
-        if (p.loopStart !== null && p.loopEnd !== null && p.loopEnd > p.loopStart) {
-          const yLoopBottom = hitY - (p.loopStart - currentTime) * pxPerSec;
-          const yLoopTop = hitY - (p.loopEnd - currentTime) * pxPerSec;
-          const bandTop = Math.max(0, yLoopTop);
-          const bandBot = Math.min(hitY, yLoopBottom);
-          if (bandBot > bandTop) {
-            ctx.fillStyle = 'rgba(56, 189, 248, 0.065)';
-            ctx.fillRect(0, bandTop, width, bandBot - bandTop);
-          }
-          drawLoopMarker(ctx, yLoopBottom, width, hitY, 'A', '#38bdf8');
-          drawLoopMarker(ctx, yLoopTop, width, hitY, 'B', '#34d399');
-        } else if (p.loopStart !== null) {
-          const yLoopA = hitY - (p.loopStart - currentTime) * pxPerSec;
-          drawLoopMarker(ctx, yLoopA, width, hitY, 'A', '#38bdf8');
+        if (isMeasure) {
+          const measureNum = Math.floor(b / beatsPerMeasure) + 1;
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.30)';
+          ctx.font = '500 10px "JetBrains Mono", ui-monospace, monospace';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(String(measureNum), 8, y - 3);
         }
+      }
+
+      // A-B Loop Region
+      if (p.loopStart !== null && p.loopEnd !== null && p.loopEnd > p.loopStart) {
+        const yLoopBottom = hitY - (p.loopStart - currentTime) * pxPerSec;
+        const yLoopTop = hitY - (p.loopEnd - currentTime) * pxPerSec;
+        const bandTop = Math.max(0, yLoopTop);
+        const bandBot = Math.min(hitY, yLoopBottom);
+        if (bandBot > bandTop) {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.065)';
+          ctx.fillRect(0, bandTop, width, bandBot - bandTop);
+        }
+        drawLoopMarker(ctx, yLoopBottom, width, hitY, 'A', '#38bdf8');
+        drawLoopMarker(ctx, yLoopTop, width, hitY, 'B', '#34d399');
+      } else if (p.loopStart !== null) {
+        const yLoopA = hitY - (p.loopStart - currentTime) * pxPerSec;
+        drawLoopMarker(ctx, yLoopA, width, hitY, 'A', '#38bdf8');
       }
 
       // 5. Vertical active-key light columns + particle triggers
@@ -387,7 +374,7 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = (props) => 
 
       // 6. Waiting-key highlight lanes in Practice Wait Mode
       const waitingSet = new Set(p.waitingMidis);
-      if (p.playMode === 'practice' && waitingSet.size > 0) {
+      if (waitingSet.size > 0) {
         waitingSet.forEach((midi) => {
           const k = KEY_BY_MIDI[midi];
           if (!k) return;
@@ -401,36 +388,25 @@ export const FallingNotesCanvas: React.FC<FallingNotesCanvasProps> = (props) => 
         });
       }
 
-      // 7. Render Note Bars (either falling song bars or upward freeplay bars)
-      if (p.playMode === 'freeplay') {
-        renderFreeplayNotes(
-          ctx,
-          p.freeplayNotesRef.current,
-          width,
-          hitY,
-          nowMs,
-          p.showNoteLabels,
-        );
-      } else {
-        renderSongNotes(
-          ctx,
-          p.song.notes,
-          currentTime,
-          lookahead,
-          pxPerSec,
-          width,
-          hitY,
-          p.activeHands,
-          p.activeKeys,
-          waitingSet,
-          p.showNoteLabels,
-          p.showFingerNumbers,
-          pulse,
-        );
-      }
+      // 7. Render falling song note bars
+      renderSongNotes(
+        ctx,
+        p.song.notes,
+        currentTime,
+        lookahead,
+        pxPerSec,
+        width,
+        hitY,
+        p.activeHands,
+        p.activeKeys,
+        waitingSet,
+        p.showNoteLabels,
+        p.showFingerNumbers,
+        pulse,
+      );
 
       // 8. Practice Wait Mode pulsing target rings right at the strike line
-      if (p.playMode === 'practice' && waitingSet.size > 0) {
+      if (waitingSet.size > 0) {
         waitingSet.forEach((midi) => {
           const k = KEY_BY_MIDI[midi];
           if (!k) return;
@@ -760,99 +736,6 @@ function drawFingerBadge(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(String(finger), cx, cy + 0.5);
-}
-
-function renderFreeplayNotes(
-  ctx: CanvasRenderingContext2D,
-  bars: FreeplayNoteBar[],
-  width: number,
-  hitY: number,
-  nowMs: number,
-  showNoteLabels: boolean,
-): void {
-  if (!bars || bars.length === 0) return;
-
-  const risePxPerSec = 175;
-  const epochNowMs = Date.now();
-
-  for (let i = 0; i < bars.length; i++) {
-    const bar = bars[i];
-    const keyDef = KEY_BY_MIDI[bar.midi];
-    if (!keyDef) continue;
-
-    // Support both performance.now() (ms), Date.now() (ms), or seconds seamlessly
-    let startAgeSec: number;
-    let endAgeSec: number;
-    if (bar.startedAt > 1e11) {
-      // Date.now() epoch ms
-      startAgeSec = Math.max(0, (epochNowMs - bar.startedAt) / 1000);
-      endAgeSec =
-        bar.endedAt === null ? 0 : Math.max(0, (epochNowMs - bar.endedAt) / 1000);
-    } else if (bar.startedAt > 1e4 || Math.abs(nowMs - bar.startedAt) < 120_000) {
-      // performance.now() ms
-      startAgeSec = Math.max(0, (nowMs - bar.startedAt) / 1000);
-      endAgeSec =
-        bar.endedAt === null ? 0 : Math.max(0, (nowMs - bar.endedAt) / 1000);
-    } else {
-      // Seconds relative to performance.now() / 1000
-      const nowSec = nowMs / 1000;
-      startAgeSec = Math.max(0, nowSec - bar.startedAt);
-      endAgeSec = bar.endedAt === null ? 0 : Math.max(0, nowSec - bar.endedAt);
-    }
-
-    const yTop = hitY - startAgeSec * risePxPerSec;
-    const yBottom = hitY - endAgeSec * risePxPerSec;
-    if (yBottom < -20 || yTop > hitY + 4) continue;
-
-    const clampedBottom = Math.min(hitY, yBottom);
-    const barH = Math.max(10, clampedBottom - yTop);
-    const drawY = clampedBottom - barH;
-
-    const laneX = keyDef.xNorm * width;
-    const laneW = keyDef.widthNorm * width;
-    const inset = keyDef.isBlack
-      ? Math.max(1.2, laneW * 0.06)
-      : Math.max(2, laneW * 0.09);
-    const barX = laneX + inset;
-    const barW = Math.max(8, laneW - inset * 2);
-    const radius = Math.min(7, barW * 0.26, barH * 0.42);
-    const pal = getPalette(bar.hand, keyDef.isBlack);
-
-    // Gentle fade-out as rising bars approach the top of the stage
-    const topFade = Math.max(0.08, Math.min(1, (clampedBottom + 20) / (hitY * 0.28)));
-
-    ctx.save();
-    ctx.globalAlpha = topFade;
-    if (bar.endedAt === null) {
-      ctx.shadowColor = pal.glow;
-      ctx.shadowBlur = 16;
-    }
-
-    drawRoundedRectPath(ctx, barX, drawY, barW, barH, radius);
-    const grad = ctx.createLinearGradient(barX, drawY, barX + barW, clampedBottom);
-    grad.addColorStop(0, pal.top);
-    grad.addColorStop(0.55, pal.mid);
-    grad.addColorStop(1, pal.bottom);
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = pal.border;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    if (showNoteLabels && barW >= 18 && barH >= 22) {
-      drawNoteLabelText(
-        ctx,
-        barX + barW * 0.5,
-        clampedBottom - Math.min(13, barH * 0.5),
-        midiToNoteName(bar.midi),
-        barW,
-      );
-    }
-
-    ctx.restore();
-  }
 }
 
 export default FallingNotesCanvas;

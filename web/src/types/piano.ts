@@ -5,7 +5,7 @@
 
 export type Hand = 'left' | 'right';
 
-export type PlayMode = 'watch' | 'practice' | 'rhythm' | 'freeplay';
+export type PlayMode = 'practice';
 
 export type TimbreId = 'grand' | 'warm' | 'bright';
 
@@ -76,6 +76,7 @@ export interface Song {
   timeSignature: [number, number];
   description: string;
   source?: 'hacka2' | 'builtin' | 'midi';
+  youtubeVideoId?: string;
   notes: SongNote[];
 }
 
