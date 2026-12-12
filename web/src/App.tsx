@@ -632,6 +632,7 @@ export const App: React.FC = () => {
         paperKeysLocked={paperStatus.keysLocked}
         paperTotalKeys={paperStatus.totalKeys}
         paperIsBent={paperStatus.isBent}
+        paperRecording={Boolean(paperStatus.recording)}
         midiDevices={midiDevices}
         onOpenSongLibrary={() => setLibraryOpen(true)}
         onTogglePlay={handleTogglePlay}

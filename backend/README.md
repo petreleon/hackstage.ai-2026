@@ -9,7 +9,8 @@ Real-time Python computer vision, Apple M4 Metal-trained contact-shadow detectio
   - **HTTP (`http://0.0.0.0:8766`)**:
     - `GET /video` — Live `multipart/x-mixed-replace` MJPEG stream (~20–30 FPS, CORS enabled).
     - `GET /frame.jpg` — Latest single JPEG snapshot.
-    - `GET /health` — Live JSON telemetry (`ok`, `fps`, `state`, `keysLocked`, `bendRmsPx`, `bendMaxPx`, `isBent`, `sourceMode`, `bendSim`, `contactMode`, `shadowModel`, `shadowModelLoaded`, `shadowLatencyMs`, `wsClients`).
+    - `GET /health` — Live JSON telemetry (`ok`, `fps`, `state`, `keysLocked`, `bendRmsPx`, `bendMaxPx`, `isBent`, `sourceMode`, `bendSim`, `contactMode`, `shadowModel`, `shadowModelLoaded`, `shadowLatencyMs`, `recording`, `recordingDurationSec`, `recordingFrames`, `recordingDir`, `lastRecordingDir`, `wsClients`).
+    - `POST /record/start` & `POST /record/stop` — Start/stop dual-stream MP4 (`raw_cam.mp4` + `overlay_cam.mp4`) and `events.jsonl` session recording.
 - **`individual_key_tracker.py`**: Independent per-key detector & deformable mesh tracker for all 25 F3–F5 keys on flat, arched, creased, or wavy A4 paper.
 - **`contact_shadow_features.py`**: Curved 2nd-order local paper surface illumination (`I_quad(x, y)`) normalizer & 8-channel contact-shadow penumbra feature extractor (`< 0.3 ms/finger`).
 - **`train_contact_shadow_metal.py`**: Apple M4 Metal GPU (`tensorflow==2.18.0` + `tensorflow-metal==1.2.0`) trainer for `BentContactShadowNet` (dual-head `contact_logit` + `shadow_mask`, exports FP32 & INT8 LiteRT models to `backend/models/`).
@@ -61,6 +62,7 @@ Add `--auto-fallback` to automatically fall back to the demo recording if no web
 | `--contact-mode` | `hybrid` | Contact detection mode: `hybrid`, `shadow`, or `hacka2` |
 | `--shadow-model` | `None` | Optional custom `.tflite` path (default: `backend/models/bent_contact_shadow.tflite`) |
 | `--shadow-int8` | `False` | Use INT8 quantized `bent_contact_shadow_int8.tflite` |
+| `--recordings-dir` | `recordings/` | Output directory for recorded sessions (`raw_cam.mp4`, `overlay_cam.mp4`, `events.jsonl`) |
 | `--ws-port` | `8765` | WebSocket server port |
 | `--http-port` | `8766` | HTTP MJPEG/snapshot/health server port |
 | `--draw-overlay` | `False` | Bake OpenCV key polygons into MJPEG frames |
@@ -75,5 +77,7 @@ Add `--auto-fallback` to automatically fall back to the demo recording if no web
 {"type": "command", "action": "calibrate_c4"}
 {"type": "command", "action": "set_bend_sim", "value": "arch"}
 {"type": "command", "action": "set_source", "value": "camera"}
+{"type": "command", "action": "start_recording"}
+{"type": "command", "action": "stop_recording"}
 ```
 (`set_source` accepts `"camera"` or `"recording"` / `"video"`.)

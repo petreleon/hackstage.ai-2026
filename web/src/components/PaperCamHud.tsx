@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   CameraOff,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Circle,
   Cpu,
   Maximize2,
   Minimize2,
@@ -12,6 +14,8 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
+  Square,
+  Video,
   Wifi,
   WifiOff,
   X,
@@ -101,6 +105,13 @@ function buildStreamSrc(videoUrl: string, nonce: number): string {
   return `${videoUrl}${sep}t=${nonce}`;
 }
 
+function formatRecDuration(sec: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
 export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   open,
   status,
@@ -121,6 +132,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   const [streamFailed, setStreamFailed] = useState(false);
   const [streamLoaded, setStreamLoaded] = useState(false);
   const [streamNonce, setStreamNonce] = useState(1);
+  const [dismissedSavedDir, setDismissedSavedDir] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -279,6 +291,13 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   const bendMaxPx = status.bendMaxPx ?? 0;
   const bendSim: PaperBendSim = status.bendSim ?? 'none';
   const sourceMode = status.sourceMode ?? (status.simulated ? 'sim' : 'camera');
+
+  const isRecording = Boolean(status.recording);
+  const recDurationSec = status.recordingDurationSec ?? 0;
+  const savedDir =
+    !isRecording && status.lastRecordingDir && dismissedSavedDir !== status.lastRecordingDir
+      ? status.lastRecordingDir
+      : null;
 
   const currentAspect = hasLiveMjpeg ? streamAspect : 16 / 9;
   const viewportAspectStyle: React.CSSProperties = {
@@ -772,7 +791,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               {hasLiveMjpeg && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/85 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-white shadow">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
-                  LIVE
+                  LIVE · {sourceMode === 'video' ? 'Demo' : 'Live Cam'}
                 </span>
               )}
               {bendSim !== 'none' && (
@@ -781,6 +800,14 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 </span>
               )}
             </div>
+
+            {/* Pulsing REC Timer Pill (Top-Right of Video, opposite LIVE, zero overlap) */}
+            {isRecording && (
+              <div className="pointer-events-none absolute right-2 top-2 z-20 inline-flex items-center gap-1.5 rounded-full bg-rose-600/92 px-2 py-0.5 font-mono text-[9.5px] font-bold tracking-wider text-white ring-1 ring-rose-300/60 shadow-[0_0_14px_rgba(244,63,94,0.65)]">
+                <span className="h-1.5 w-1.5 animate-ping rounded-full bg-white" />
+                <span>REC {formatRecDuration(recDurationSec)}</span>
+              </div>
+            )}
           </div>
 
           {webcamError && (
@@ -788,93 +815,156 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               {webcamError}
             </div>
           )}
+
+          {/* Compact 1-line confirmation bar when a recording completes */}
+          {savedDir && (
+            <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-emerald-500/14 px-2.5 py-1 text-[10px] text-emerald-200 ring-1 ring-emerald-400/30">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                <span className="truncate font-mono" title={`Saved ${savedDir}`}>
+                  Saved {savedDir}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setDismissedSavedDir(savedDir)}
+                className="shrink-0 text-emerald-300/70 transition hover:text-white"
+                aria-label="Dismiss saved recording notice"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* ONE Compact Bottom Action Bar (clean default PiP footprint) */}
+        {/* ONE Compact Bottom Action Bar: Rec + Stop + Controls + Connect/Disconnect */}
         <div className="flex items-center justify-between gap-1.5 border-t border-white/10 bg-[#080d19]/92 px-2.5 py-2">
-          {/* Source Toggle (Live Cam / Demo) when WS connected, else quick Connect button */}
           <div className="flex min-w-0 items-center gap-1.5">
             {isWsConnected ? (
-              <div className="flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5">
+              <>
                 <button
                   type="button"
-                  onClick={() => onSendCommand('set_source', 'camera')}
-                  className={`whitespace-nowrap rounded-md px-2 py-1 text-[10px] font-semibold transition ${
-                    sourceMode === 'camera'
-                      ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
-                      : 'text-slate-400 hover:text-slate-200'
+                  disabled={isRecording}
+                  onClick={() => {
+                    setDismissedSavedDir(null);
+                    onSendCommand('start_recording');
+                  }}
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-[10.5px] font-semibold transition ${
+                    isRecording
+                      ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/55 shadow-[0_0_12px_rgba(244,63,94,0.3)]'
+                      : 'bg-rose-500/18 text-rose-200 ring-1 ring-rose-400/45 hover:bg-rose-500/30 hover:text-white'
                   }`}
+                  title="Start recording raw_cam.mp4, overlay_cam.mp4 & events.jsonl"
+                  aria-label="Record camera session"
                 >
-                  Live Cam
+                  <Circle
+                    className={`h-2.5 w-2.5 fill-rose-500 text-rose-400 ${
+                      isRecording ? 'animate-pulse' : ''
+                    }`}
+                  />
+                  <span>{isRecording ? formatRecDuration(recDurationSec) : 'Rec'}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onSendCommand('set_source', 'recording')}
-                  className={`whitespace-nowrap rounded-md px-2 py-1 text-[10px] font-semibold transition ${
-                    sourceMode === 'video'
-                      ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/45'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Demo
-                </button>
-              </div>
-            ) : null}
 
-            <button
-              type="button"
-              onClick={() => {
-                if (isWsConnected) {
-                  onDisconnect();
-                } else {
-                  onConnect(urlInput);
-                }
-              }}
-              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-[10.5px] font-semibold transition ${
-                isWsConnected
-                  ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/40 hover:bg-rose-500/30'
-                  : 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30'
-              }`}
-              title={isWsConnected ? 'Disconnect Python vision backend' : `Connect to ${urlInput}`}
-            >
-              {isWsConnected ? (
-                <>
-                  <WifiOff className="h-3 w-3" />
+                <button
+                  type="button"
+                  disabled={!isRecording}
+                  onClick={() => onSendCommand('stop_recording')}
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-[10.5px] font-semibold transition ${
+                    isRecording
+                      ? 'bg-rose-600 text-white ring-1 ring-rose-300/70 shadow-[0_0_14px_rgba(244,63,94,0.5)] hover:bg-rose-500'
+                      : 'bg-white/[0.04] text-slate-500 ring-1 ring-white/10 cursor-not-allowed'
+                  }`}
+                  title="Stop active camera recording"
+                  aria-label="Stop recording"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
                   <span>Stop</span>
-                </>
-              ) : (
-                <>
-                  <Wifi className="h-3 w-3" />
-                  <span>Connect</span>
-                </>
-              )}
-            </button>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onConnect(urlInput)}
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-sky-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-sky-200 ring-1 ring-sky-400/40 transition hover:bg-sky-500/30"
+                title={`Connect to ${urlInput}`}
+              >
+                <Wifi className="h-3 w-3" />
+                <span>Connect</span>
+              </button>
+            )}
           </div>
 
-          {/* Collapsible Controls Drawer Toggle */}
-          <button
-            type="button"
-            onClick={() => setControlsOpen((v) => !v)}
-            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition ${
-              controlsOpen
-                ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
-                : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-            aria-expanded={controlsOpen}
-          >
-            <SlidersHorizontal className="h-3 w-3" />
-            <span>Controls</span>
-            {controlsOpen ? (
-              <ChevronUp className="h-3 w-3" />
-            ) : (
-              <ChevronDown className="h-3 w-3" />
+          {/* Right cluster: Collapsible Controls Drawer Toggle + Disconnect Icon */}
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setControlsOpen((v) => !v)}
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition ${
+                controlsOpen
+                  ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
+                  : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+              }`}
+              aria-expanded={controlsOpen}
+            >
+              <SlidersHorizontal className="h-3 w-3" />
+              <span>Controls</span>
+              {controlsOpen ? (
+                <ChevronUp className="h-3 w-3" />
+              ) : (
+                <ChevronDown className="h-3 w-3" />
+              )}
+            </button>
+
+            {isWsConnected && (
+              <button
+                type="button"
+                onClick={onDisconnect}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200"
+                title="Disconnect Python vision backend"
+                aria-label="Disconnect backend"
+              >
+                <WifiOff className="h-3 w-3" />
+              </button>
             )}
-          </button>
+          </div>
         </div>
 
         {/* Collapsible Secondary Dev Controls Drawer (hidden by default for clean filming) */}
         {controlsOpen && (
           <div className="space-y-2.5 border-t border-white/10 bg-[#070b15]/96 px-3 py-2.5">
+            {/* Source Switcher when WS Connected */}
+            {isWsConnected && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex shrink-0 items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  <Video className="h-3 w-3 text-sky-400" />
+                  Source
+                </span>
+                <div className="grid grid-cols-2 gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => onSendCommand('set_source', 'camera')}
+                    className={`whitespace-nowrap rounded-md px-2.5 py-1 text-[10px] font-semibold transition ${
+                      sourceMode === 'camera'
+                        ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Live Cam
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSendCommand('set_source', 'recording')}
+                    className={`whitespace-nowrap rounded-md px-2.5 py-1 text-[10px] font-semibold transition ${
+                      sourceMode === 'video'
+                        ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/45'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Demo Video
+                  </button>
+                </div>
+              </div>
+            )}
             {/* Bend Deformation Test Controls */}
             <div className="flex items-center justify-between gap-2">
               <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -988,7 +1078,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                     : 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30'
                 }`}
               >
-                {isWsConnected ? 'Stop' : 'Link'}
+                {isWsConnected ? 'Unlink' : 'Link'}
               </button>
             </form>
           </div>

@@ -21,7 +21,9 @@ export type PaperCommandAction =
   | 'reset_keys'
   | 'calibrate_c4'
   | 'set_bend_sim'
-  | 'set_source';
+  | 'set_source'
+  | 'start_recording'
+  | 'stop_recording';
 
 export interface PaperBridgeCallbacks {
   onNoteOn?: (midi: number, velocity: number, source: 'paper' | 'midi') => void;
@@ -212,6 +214,11 @@ export function createInitialSimulatedStatus(wsUrl = DEFAULT_PAPER_WS_URL): Pape
     shadowModel: 'BentContactShadowNet (sim)',
     shadowModelLoaded: true,
     shadowLatencyMs: 0.18,
+    recording: false,
+    recordingDurationSec: 0,
+    recordingFrames: 0,
+    recordingDir: null,
+    lastRecordingDir: null,
   };
 }
 
@@ -279,6 +286,15 @@ interface RawPaperMessage {
   shadow_model_loaded?: boolean;
   shadowLatencyMs?: number;
   shadow_latency_ms?: number;
+  recording?: boolean;
+  recordingDurationSec?: number;
+  recording_duration_sec?: number;
+  recordingFrames?: number;
+  recording_frames?: number;
+  recordingDir?: string | null;
+  recording_dir?: string | null;
+  lastRecordingDir?: string | null;
+  last_recording_dir?: string | null;
   activeFingers?: RawFinger[];
   active_fingers?: RawFinger[];
   keys?: RawTrackedKey[];
@@ -337,6 +353,11 @@ export class PaperPianoBridge {
       shadowModel: null,
       shadowModelLoaded: false,
       shadowLatencyMs: 0,
+      recording: false,
+      recordingDurationSec: 0,
+      recordingFrames: 0,
+      recordingDir: null,
+      lastRecordingDir: null,
     };
   }
 
@@ -403,6 +424,10 @@ export class PaperPianoBridge {
       shadowModel: null,
       shadowModelLoaded: false,
       shadowLatencyMs: 0,
+      recording: false,
+      recordingDurationSec: 0,
+      recordingFrames: 0,
+      recordingDir: null,
     };
     this.emitStatus();
 
@@ -532,6 +557,10 @@ export class PaperPianoBridge {
       shadowModel: null,
       shadowModelLoaded: false,
       shadowLatencyMs: 0,
+      recording: false,
+      recordingDurationSec: 0,
+      recordingFrames: 0,
+      recordingDir: null,
     };
     this.emitStatus();
   }
@@ -838,6 +867,16 @@ export class PaperPianoBridge {
         msg.shadowModelLoaded !== undefined ? msg.shadowModelLoaded : msg.shadow_model_loaded;
       const shadowLatencyRaw =
         msg.shadowLatencyMs !== undefined ? msg.shadowLatencyMs : msg.shadow_latency_ms;
+      const recordingDurRaw =
+        msg.recordingDurationSec !== undefined
+          ? msg.recordingDurationSec
+          : msg.recording_duration_sec;
+      const recordingFramesRaw =
+        msg.recordingFrames !== undefined ? msg.recordingFrames : msg.recording_frames;
+      const recordingDirRaw =
+        msg.recordingDir !== undefined ? msg.recordingDir : msg.recording_dir;
+      const lastRecordingDirRaw =
+        msg.lastRecordingDir !== undefined ? msg.lastRecordingDir : msg.last_recording_dir;
 
       this.status = {
         ...this.status,
@@ -880,6 +919,22 @@ export class PaperPianoBridge {
           typeof shadowLatencyRaw === 'number' && Number.isFinite(shadowLatencyRaw)
             ? shadowLatencyRaw
             : this.status.shadowLatencyMs ?? 0,
+        recording:
+          typeof msg.recording === 'boolean' ? msg.recording : this.status.recording ?? false,
+        recordingDurationSec:
+          typeof recordingDurRaw === 'number' && Number.isFinite(recordingDurRaw)
+            ? recordingDurRaw
+            : this.status.recordingDurationSec ?? 0,
+        recordingFrames:
+          typeof recordingFramesRaw === 'number' && Number.isFinite(recordingFramesRaw)
+            ? recordingFramesRaw
+            : this.status.recordingFrames ?? 0,
+        recordingDir:
+          recordingDirRaw !== undefined ? recordingDirRaw : this.status.recordingDir ?? null,
+        lastRecordingDir:
+          lastRecordingDirRaw !== undefined
+            ? lastRecordingDirRaw
+            : this.status.lastRecordingDir ?? null,
         activeFingers: fingers,
         trackedKeys,
       };

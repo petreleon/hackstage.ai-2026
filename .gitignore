@@ -17,3 +17,6 @@ npm-debug.log*
 __pycache__/
 *.pyc
 .env*
+
+# Local camera session recordings
+recordings/

@@ -40,6 +40,7 @@ export interface TopTransportBarProps {
   paperKeysLocked?: number;
   paperTotalKeys?: number;
   paperIsBent?: boolean;
+  paperRecording?: boolean;
   midiDevices: string[];
   onOpenSongLibrary: () => void;
   onTogglePlay: () => void;
@@ -103,6 +104,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   paperKeysLocked = 0,
   paperTotalKeys = 25,
   paperIsBent = false,
+  paperRecording = false,
   midiDevices,
   onOpenSongLibrary,
   onTogglePlay,
@@ -609,25 +611,39 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               onTogglePaperHud();
             }}
             className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 text-xs font-semibold transition ${
-              paperHudOpen
-                ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 shadow-[0_0_16px_rgba(52,211,153,0.18)]'
-                : 'border-white/10 bg-white/[0.04] text-slate-200 hover:border-white/20 hover:bg-white/10'
+              paperRecording
+                ? 'border-rose-400/60 bg-rose-500/18 text-rose-100 shadow-[0_0_16px_rgba(244,63,94,0.3)]'
+                : paperHudOpen
+                  ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 shadow-[0_0_16px_rgba(52,211,153,0.18)]'
+                  : 'border-white/10 bg-white/[0.04] text-slate-200 hover:border-white/20 hover:bg-white/10'
             }`}
-            title="Toggle Paper Piano A4 Vision HUD"
+            title={paperRecording ? 'Recording active — toggle Paper Piano HUD' : 'Toggle Paper Piano A4 Vision HUD'}
           >
-            <span className={`h-2 w-2 shrink-0 rounded-full ${paperDotClass}`} />
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                paperRecording
+                  ? 'bg-rose-500 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.95)]'
+                  : paperDotClass
+              }`}
+            />
             <Camera className="h-3.5 w-3.5 shrink-0 text-sky-300" />
             <span>{paperSimulated ? 'Paper Sim' : 'Paper Cam'}</span>
-            {paperState !== 'DISCONNECTED' && (
-              <span
-                className={`hidden rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ring-1 xl:inline ${
-                  paperIsBent
-                    ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
-                    : 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
-                }`}
-              >
-                {paperIsBent ? 'BENT' : `${paperKeysLocked}/${paperTotalKeys}`}
+            {paperRecording ? (
+              <span className="rounded bg-rose-500/30 px-1.5 py-0.5 font-mono text-[9px] font-bold tracking-wider text-rose-100 ring-1 ring-rose-400/60">
+                REC
               </span>
+            ) : (
+              paperState !== 'DISCONNECTED' && (
+                <span
+                  className={`hidden rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ring-1 xl:inline ${
+                    paperIsBent
+                      ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
+                      : 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
+                  }`}
+                >
+                  {paperIsBent ? 'BENT' : `${paperKeysLocked}/${paperTotalKeys}`}
+                </span>
+              )
             )}
           </button>
         </div>

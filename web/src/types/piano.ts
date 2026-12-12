@@ -162,6 +162,16 @@ export interface PaperStatus {
   shadowModelLoaded?: boolean;
   /** Average per-finger contact-shadow inference latency in milliseconds. */
   shadowLatencyMs?: number;
+  /** True while the Python backend is actively recording raw_cam.mp4, overlay_cam.mp4, and events.jsonl. */
+  recording?: boolean;
+  /** Elapsed recording duration in seconds while recording is active. */
+  recordingDurationSec?: number;
+  /** Total frames written during the active recording session. */
+  recordingFrames?: number;
+  /** Relative path of the active recording directory (null when idle). */
+  recordingDir?: string | null;
+  /** Relative path of the most recently completed recording directory (null if none yet). */
+  lastRecordingDir?: string | null;
 }
 
 /** Immutable snapshot of PlaybackEngine state synchronized into React UI. */

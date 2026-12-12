@@ -517,7 +517,7 @@ class RealtimeTransportServer:
                 resp = (
                     "HTTP/1.1 204 No Content\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
-                    "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                     "Access-Control-Allow-Headers: *\r\n"
                     "Content-Length: 0\r\n"
                     "Connection: close\r\n"
@@ -525,6 +525,36 @@ class RealtimeTransportServer:
                 ).encode("ascii")
                 writer.write(resp)
                 await writer.drain()
+                return
+
+            if method == "POST":
+                if path == "/record/start":
+                    if self._on_command is not None:
+                        try:
+                            self._on_command({"type": "command", "action": "start_recording"})
+                        except Exception as exc:
+                            await self._send_json(writer, 500, {"ok": False, "error": str(exc)})
+                            return
+                    await asyncio.sleep(0.06)
+                    payload = self._build_health_payload()
+                    payload["action"] = "start_recording"
+                    await self._send_json(writer, 200, payload)
+                    return
+
+                if path == "/record/stop":
+                    if self._on_command is not None:
+                        try:
+                            self._on_command({"type": "command", "action": "stop_recording"})
+                        except Exception as exc:
+                            await self._send_json(writer, 500, {"ok": False, "error": str(exc)})
+                            return
+                    await asyncio.sleep(0.06)
+                    payload = self._build_health_payload()
+                    payload["action"] = "stop_recording"
+                    await self._send_json(writer, 200, payload)
+                    return
+
+                await self._send_json(writer, 404, {"error": "Not Found"})
                 return
 
             if method not in ("GET", "HEAD"):
@@ -549,7 +579,13 @@ class RealtimeTransportServer:
                 404,
                 {
                     "error": "Not Found",
-                    "endpoints": ["/video", "/frame.jpg", "/health"],
+                    "endpoints": [
+                        "/video",
+                        "/frame.jpg",
+                        "/health",
+                        "POST /record/start",
+                        "POST /record/stop",
+                    ],
                 },
             )
         except (ConnectionError, OSError, asyncio.CancelledError):
