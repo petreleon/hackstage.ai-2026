@@ -246,7 +246,7 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
 
             {/* Practice Wait pulsing target beacon on key face */}
             {isWaiting && !isActive && (
-              <div className="pointer-events-none absolute bottom-12 flex items-center justify-center">
+              <div className="pointer-events-none absolute bottom-14 flex items-center justify-center">
                 <span className="h-3.5 w-3.5 rounded-full bg-amber-400/90 shadow-[0_0_12px_rgba(250,204,21,0.95)] animate-ping absolute" />
                 <span className="h-2.5 w-2.5 rounded-full bg-amber-500 ring-2 ring-amber-200 relative" />
               </div>
@@ -255,7 +255,7 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
             {/* PC Keyboard shortcut keycap */}
             {showPcShortcuts && keyDef.pcKey && (
               <span
-                className={`mb-1 px-1.5 py-0.5 rounded text-[10px] leading-none font-mono font-semibold uppercase tracking-wide border transition-colors ${
+                className={`mb-1 px-1.5 py-0.5 rounded text-[10px] leading-none font-mono font-semibold uppercase tracking-wide whitespace-nowrap border transition-colors ${
                   isActive
                     ? 'bg-slate-950/35 text-white border-white/40'
                     : 'bg-slate-900/8 text-slate-500 border-slate-400/35'
@@ -268,7 +268,7 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
             {/* Note label (Middle C4 highlighted as HACKA_2 calibration anchor) */}
             {showNoteLabels && (
               <span
-                className={`text-[11px] font-semibold tracking-tight leading-none px-1.5 py-0.5 rounded-full ${
+                className={`text-[11px] font-semibold tracking-tight leading-none px-1.5 py-0.5 rounded-full whitespace-nowrap ${
                   isActive
                     ? 'text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]'
                     : isMiddleC
@@ -345,9 +345,9 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
               }}
             />
 
-            {/* Practice Wait beacon on black key */}
+            {/* Practice Wait beacon on black key (positioned near top below LED strip so it never collides with bottom labels) */}
             {isWaiting && !isActive && (
-              <div className="pointer-events-none absolute bottom-8 flex items-center justify-center">
+              <div className="pointer-events-none absolute top-3.5 flex items-center justify-center">
                 <span className="h-3 w-3 rounded-full bg-amber-300/90 animate-ping absolute" />
                 <span className="h-2 w-2 rounded-full bg-amber-400 ring-1 ring-white relative" />
               </div>
@@ -356,7 +356,7 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
             {/* PC Keyboard shortcut keycap */}
             {showPcShortcuts && keyDef.pcKey && (
               <span
-                className={`mb-1 px-1 py-0.5 rounded text-[9px] leading-none font-mono font-semibold uppercase border ${
+                className={`mb-1 px-1 py-0.5 rounded text-[9px] leading-none font-mono font-semibold uppercase whitespace-nowrap border ${
                   isActive
                     ? 'bg-slate-950/40 text-white border-white/40'
                     : 'bg-white/8 text-slate-300 border-white/15'
@@ -369,7 +369,7 @@ export const PianoKeyboard: React.FC<PianoKeyboardProps> = ({
             {/* Short sharp label */}
             {showNoteLabels && (
               <span
-                className={`text-[9.5px] font-semibold leading-none tracking-tight ${
+                className={`px-0.5 text-[9.5px] font-semibold leading-none tracking-tight whitespace-nowrap ${
                   isActive ? 'text-white' : 'text-slate-400'
                 }`}
               >

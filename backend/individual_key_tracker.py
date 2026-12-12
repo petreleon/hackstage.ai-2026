@@ -152,7 +152,7 @@ class IndividualKeysResult:
     bend_rms_px: float
     bend_max_px: float
     is_bent: bool
-    source_mode: str  # 'homography_refined' | 'contour_fallback' | 'held'
+    source_mode: str  # 'homography_refined' | 'contour_fallback' | 'held' | 'none'
     processing_ms: float
 
 
@@ -488,6 +488,50 @@ def _quad_rms_error(q1: np.ndarray, q2: np.ndarray) -> float:
     return float(math.sqrt(float(np.mean(np.sum(diff * diff, axis=1)))))
 
 
+def _is_valid_convex_quad(quad: np.ndarray, min_area: float = 20.0) -> bool:
+    """Verify 4 vertices form a strictly convex, non-self-intersecting quad with area >= min_area."""
+    pts = np.asarray(quad, dtype=np.float64).reshape(4, 2)
+    if not np.all(np.isfinite(pts)):
+        return False
+    crosses = []
+    for i in range(4):
+        p0 = pts[i]
+        p1 = pts[(i + 1) & 3]
+        p2 = pts[(i + 2) & 3]
+        e1 = p1 - p0
+        e2 = p2 - p1
+        crosses.append(float(e1[0] * e2[1] - e1[1] * e2[0]))
+    if not (all(c > 1e-3 for c in crosses) or all(c < -1e-3 for c in crosses)):
+        return False
+    # Shoelace area
+    x = pts[:, 0]
+    y = pts[:, 1]
+    area = 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+    return area >= min_area
+
+
+def _build_3232_comb_template() -> np.ndarray:
+    """Build zero-mean unit-norm 1D compact 3-2-3-2 black-key template across [_RECT_X0.._RECT_X1]."""
+    x0 = int(round(_RECT_X0))
+    x1 = int(round(_RECT_X1))
+    n = max(16, x1 - x0)
+    tmpl = np.zeros(n, dtype=np.float64)
+    half_bw = 0.5 * _RECT_BLACK_W
+    for _midi, _name, st_j, _w_idx in BLACK_SPECS:
+        cx = _RECT_X0 + st_j * _RECT_WHITE_W - x0
+        a = max(0, int(round(cx - half_bw)))
+        b = min(n, int(round(cx + half_bw)))
+        tmpl[a:b] = 1.0
+    tmpl -= float(tmpl.mean())
+    nrm = float(np.linalg.norm(tmpl))
+    if nrm > 1e-6:
+        tmpl /= nrm
+    return tmpl
+
+
+_COMB_3232_TEMPLATE = _build_3232_comb_template()
+
+
 # ---------------------------------------------------------------------------
 # IndividualKeyTracker
 # ---------------------------------------------------------------------------
@@ -533,7 +577,7 @@ class IndividualKeyTracker:
         frame_bgr: np.ndarray,
         hand_boxes_px: Optional[Sequence[Tuple[int, int, int, int]]],
     ) -> Optional[np.ndarray]:
-        """Detect 10-key 3-2-3-2 dark rectangular blob pattern directly on camera frame."""
+        """Strictly detect 10-key 3-2-3-2 dark rectangular blob pattern on bright white A4 paper."""
         fh, fw = frame_bgr.shape[:2]
         scale = 0.5 if max(fh, fw) >= 800 else 1.0
         sw, sh = int(round(fw * scale)), int(round(fh * scale))
@@ -545,8 +589,8 @@ class IndividualKeyTracker:
         skin_mask = _compute_skin_mask_rect(small_bgr, small_gray, hand_boxes_px, H_id)
         darkness, paper_bg = _compute_normalized_darkness(small_gray)
 
-        # Threshold solid dark blobs; use RETR_LIST so keys inside a dark desk border are never skipped!
-        bin_mask = ((darkness >= 0.34) & (paper_bg >= 65.0) & (~skin_mask)).astype(np.uint8) * 255
+        # Require crisp dark ink on genuinely bright paper (>= 90 gray) away from skin
+        bin_mask = ((darkness >= 0.36) & (paper_bg >= 90.0) & (~skin_mask)).astype(np.uint8) * 255
         bin_mask = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, _SKIN_OPEN_K)
 
         contours, _ = cv2.findContours(bin_mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -554,26 +598,25 @@ class IndividualKeyTracker:
         candidates: List[Dict[str, object]] = []
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
-            if area < 0.00035 * frame_area or area > 0.035 * frame_area:
+            if area < 0.00045 * frame_area or area > 0.032 * frame_area:
                 continue
             rect = cv2.minAreaRect(cnt)
             (cx, cy), (rw, rh), _ang = rect
             short_s = min(rw, rh)
             long_s = max(rw, rh)
-            if short_s < 4.0 or long_s < 14.0:
+            if short_s < 4.5 or long_s < 16.0:
                 continue
             aspect = long_s / short_s
-            if aspect < 2.2 or aspect > 10.5:
+            if aspect < 2.5 or aspect > 9.2:
                 continue
             rect_area = rw * rh
-            if rect_area < 1.0 or (area / rect_area) < 0.68:
+            if rect_area < 1.0 or (area / rect_area) < 0.72:
                 continue
-            # Verify blob sits on white paper (bright paper pixels immediately outside its short sides)
             ci, ri = int(np.clip(round(cx), 0, sw - 1)), int(np.clip(round(cy), 0, sh - 1))
-            if float(darkness[ri, ci]) < 0.30:
+            if float(darkness[ri, ci]) < 0.34:
                 continue
+
             box = cv2.boxPoints(rect).astype(np.float64)
-            # Determine long axis unit vector from longest edge of box
             e01 = box[1] - box[0]
             e12 = box[2] - box[1]
             if float(np.linalg.norm(e01)) >= float(np.linalg.norm(e12)):
@@ -584,10 +627,24 @@ class IndividualKeyTracker:
                 long_vec = e12 / max(float(np.linalg.norm(e12)), 1e-6)
                 end_a = 0.5 * (box[0] + box[1])
                 end_b = 0.5 * (box[2] + box[3])
-            # Canonicalize long_vec angle to [0, pi)
             if long_vec[1] < 0 or (abs(long_vec[1]) < 1e-6 and long_vec[0] < 0):
                 long_vec = -long_vec
                 end_a, end_b = end_b, end_a
+
+            # Per-blob paper-contrast guard: sample white paper flanking both sides of the bar!
+            side_vec = np.array([-long_vec[1], long_vec[0]], dtype=np.float64)
+            side_off = 0.85 * short_s
+            p_l = np.array([cx, cy], dtype=np.float64) - side_off * side_vec
+            p_r = np.array([cx, cy], dtype=np.float64) + side_off * side_vec
+            lx, ly = int(np.clip(round(p_l[0]), 0, sw - 1)), int(np.clip(round(p_l[1]), 0, sh - 1))
+            rx, ry = int(np.clip(round(p_r[0]), 0, sw - 1)), int(np.clip(round(p_r[1]), 0, sh - 1))
+            if skin_mask[ly, lx] or skin_mask[ry, rx]:
+                continue
+            ink_g = float(small_gray[ri, ci])
+            flank_g = 0.5 * (float(small_gray[ly, lx]) + float(small_gray[ry, rx]))
+            if flank_g < 90.0 or (flank_g - ink_g) < 48.0:
+                continue
+
             theta = math.atan2(long_vec[1], long_vec[0])  # [0, pi)
             candidates.append(
                 {
@@ -602,10 +659,10 @@ class IndividualKeyTracker:
                 }
             )
 
-        if len(candidates) < 5:
+        if len(candidates) < 6:
             return None
 
-        # Find largest consistent orientation + size + band cluster
+        # Find largest consistent orientation + tight size + band cluster
         best_cluster: List[Dict[str, object]] = []
         for seed in candidates:
             th0 = float(seed["theta"])  # type: ignore[arg-type]
@@ -617,32 +674,30 @@ class IndividualKeyTracker:
             for c in candidates:
                 dth = abs(float(c["theta"]) - th0)  # type: ignore[arg-type]
                 dth = min(dth, math.pi - dth)
-                if dth > math.radians(24.0):
+                if dth > math.radians(18.0):
                     continue
-                if not (0.55 * l0 <= float(c["long"]) <= 1.65 * l0):  # type: ignore[arg-type]
+                if not (0.68 * l0 <= float(c["long"]) <= 1.42 * l0):  # type: ignore[arg-type]
                     continue
-                if not (0.55 * s0 <= float(c["short"]) <= 1.75 * s0):  # type: ignore[arg-type]
+                if not (0.62 * s0 <= float(c["short"]) <= 1.52 * s0):  # type: ignore[arg-type]
                     continue
                 cc = np.array([c["cx"], c["cy"]], dtype=np.float64)
                 along_long = abs(float(np.dot(cc - c0, v_long)))
-                if along_long > 0.85 * l0:
+                if along_long > 0.58 * l0:
                     continue
                 cl.append(c)
             if len(cl) > len(best_cluster):
                 best_cluster = cl
 
-        if len(best_cluster) < 5:
+        if len(best_cluster) < 6:
             return None
 
         # Mean long axis and perpendicular keyboard u-axis
         mean_v = np.mean([c["long_vec"] for c in best_cluster], axis=0)
         mean_v = mean_v / max(float(np.linalg.norm(mean_v)), 1e-6)
         u_axis = np.array([mean_v[1], -mean_v[0]], dtype=np.float64)
-        # Ensure right-handed frame (u_axis x mean_v > 0 -> normal image orientation)
         if u_axis[0] * mean_v[1] - u_axis[1] * mean_v[0] < 0:
             u_axis = -u_axis
 
-        # Project cluster onto u_axis and orient end_a (top) -> end_b (bottom) along mean_v
         projs = []
         for c in best_cluster:
             pt = np.array([c["cx"], c["cy"]], dtype=np.float64)
@@ -651,14 +706,15 @@ class IndividualKeyTracker:
             eb = np.asarray(c["end_b"], dtype=np.float64)
             if float(np.dot(eb - ea, mean_v)) < 0:
                 ea, eb = eb, ea
-            projs.append((p_u, ea, eb, float(c["short"])))
+            projs.append((p_u, ea, eb, float(c["short"]), float(c["long"])))
         projs.sort(key=lambda item: item[0])
 
-        # Match against the 3-2-3-2 station indices in BOTH 0-deg and 180-deg orientations
+        # Match against the 3-2-3-2 station indices in BOTH 0-deg and 180-deg orientations,
+        # while REJECTING regular periodic stripes that also occupy white-only gaps (4, 7, 11)!
         target_stations = np.array(BLACK_DIVIDER_STATIONS, dtype=np.float64)  # [1,2,3,5,6,8,9,10,12,13]
+        gap_stations = (4.0, 7.0, 11.0)
         best_score = -1.0
         best_pairs: List[Tuple[int, np.ndarray, np.ndarray]] = []
-        best_flip = False
 
         for flip in (False, True):
             if not flip:
@@ -668,52 +724,59 @@ class IndividualKeyTracker:
                 xs = np.array([-p[0] for p in reversed(projs)], dtype=np.float64)
                 ordered = list(reversed(projs))
 
-            # Try anchoring pairs (i, k) of blobs to pairs of target stations
             n_b = len(xs)
             med_bw = float(np.median([p[3] for p in ordered]))
-            est_ww_min = med_bw / BLACK_TO_WHITE_W_RATIO * 0.65
-            est_ww_max = med_bw / BLACK_TO_WHITE_W_RATIO * 1.65
+            est_ww_min = med_bw / BLACK_TO_WHITE_W_RATIO * 0.72
+            est_ww_max = med_bw / BLACK_TO_WHITE_W_RATIO * 1.48
 
             for i in range(n_b - 1):
                 for k in range(i + 1, n_b):
                     dx_px = xs[k] - xs[i]
-                    if dx_px < est_ww_min * 2.5:
+                    if dx_px < est_ww_min * 4.5:
                         continue
                     for ti in range(len(target_stations) - 1):
                         for tk in range(ti + 1, len(target_stations)):
                             ds = target_stations[tk] - target_stations[ti]
-                            if ds < 3.0:
+                            if ds < 5.0:
                                 continue
                             ww = dx_px / ds
                             if not (est_ww_min <= ww <= est_ww_max):
                                 continue
                             x0 = xs[i] - target_stations[ti] * ww
-                            # Match all blobs greedily to nearest station
                             used_t: Set[int] = set()
                             matched: List[Tuple[int, np.ndarray, np.ndarray]] = []
                             err_sum = 0.0
+                            gap_violations = 0
                             for bi in range(n_b):
                                 s_est = (xs[bi] - x0) / ww
+                                if any(abs(s_est - g) <= 0.28 for g in gap_stations):
+                                    gap_violations += 1
                                 t_idx = int(np.argmin(np.abs(target_stations - s_est)))
                                 err = abs(target_stations[t_idx] - s_est)
-                                if err <= 0.28 and t_idx not in used_t:
+                                if err <= 0.22 and t_idx not in used_t:
                                     used_t.add(t_idx)
                                     ea, eb = ordered[bi][1], ordered[bi][2]
                                     if flip:
                                         ea, eb = eb, ea
                                     matched.append((int(target_stations[t_idx]), ea, eb))
                                     err_sum += err
-                            if len(matched) < 5:
+                            if len(matched) < 6 or gap_violations > 0:
                                 continue
-                            # Reward more matches, wider span, and lower spacing error
                             span = max(m[0] for m in matched) - min(m[0] for m in matched)
-                            score = len(matched) * 2.5 + 0.25 * span - 2.0 * (err_sum / len(matched))
+                            mean_err = err_sum / len(matched)
+                            if span < 7 or mean_err > 0.16:
+                                continue
+                            # Require matches across at least 2 distinct 3-2-3-2 groups
+                            n_left_g = sum(1 for m in matched if m[0] <= 6)
+                            n_right_g = sum(1 for m in matched if m[0] >= 8)
+                            if n_left_g < 2 or n_right_g < 2:
+                                continue
+                            score = len(matched) * 3.0 + 0.25 * span - 3.5 * mean_err
                             if score > best_score:
                                 best_score = score
                                 best_pairs = matched
-                                best_flip = flip
 
-        if len(best_pairs) < 5:
+        if len(best_pairs) < 6:
             return None
 
         # Build homography correspondences from matched black-key top & bottom midpoints
@@ -729,10 +792,173 @@ class IndividualKeyTracker:
 
         src_arr = np.array(src_uv, dtype=np.float32)
         dst_arr = np.array(dst_px, dtype=np.float32)
-        H, inliers = cv2.findHomography(src_arr, dst_arr, cv2.RANSAC, 6.0)
-        if H is None or inliers is None or int(np.sum(inliers)) < 6:
+        H, inliers = cv2.findHomography(src_arr, dst_arr, cv2.RANSAC, 5.5)
+        if H is None or inliers is None or int(np.sum(inliers)) < 10:
             return None
-        return H.astype(np.float64)
+        H64 = H.astype(np.float64)
+
+        # Strict geometric plausibility check on projected keyboard bounding quad
+        kbd_uv = np.array(
+            [[PIANO_U0, PIANO_V0], [PIANO_U1, PIANO_V0], [PIANO_U1, PIANO_V1], [PIANO_U0, PIANO_V1]],
+            dtype=np.float64,
+        )
+        ws = H64[2, 0] * kbd_uv[:, 0] + H64[2, 1] * kbd_uv[:, 1] + H64[2, 2]
+        if float(np.min(ws)) <= 1e-4 or float(np.min(ws)) / max(float(np.max(ws)), 1e-6) < 0.28:
+            return None
+        kbd_px = cv2.perspectiveTransform(kbd_uv.astype(np.float32).reshape(-1, 1, 2), H64).reshape(4, 2)
+        if not _is_valid_convex_quad(kbd_px, min_area=5500.0):
+            return None
+        if (
+            float(kbd_px[:, 0].min()) < -0.25 * fw
+            or float(kbd_px[:, 0].max()) > 1.25 * fw
+            or float(kbd_px[:, 1].min()) < -0.25 * fh
+            or float(kbd_px[:, 1].max()) > 1.25 * fh
+        ):
+            return None
+        top_w = float(np.linalg.norm(kbd_px[1] - kbd_px[0]))
+        bot_w = float(np.linalg.norm(kbd_px[2] - kbd_px[3]))
+        left_h = float(np.linalg.norm(kbd_px[3] - kbd_px[0]))
+        right_h = float(np.linalg.norm(kbd_px[2] - kbd_px[1]))
+        avg_w = 0.5 * (top_w + bot_w)
+        avg_h = 0.5 * (left_h + right_h)
+        if avg_w < 140.0 or avg_h < 50.0:
+            return None
+        aspect_kbd = avg_w / max(avg_h, 1.0)
+        if aspect_kbd < 1.05 or aspect_kbd > 4.6:
+            return None
+        return H64
+
+    def _validate_contour_fallback_rect(
+        self,
+        rect_bgr: np.ndarray,
+        rect_gray: np.ndarray,
+        skin_mask: np.ndarray,
+        in_frame_mask: np.ndarray,
+        bk_quads: List[Optional[np.ndarray]],
+    ) -> bool:
+        """Strict photometric + 3-2-3-2 comb + skin/paper check on rectified fallback candidate."""
+        detected = [(idx, q) for idx, q in enumerate(bk_quads) if q is not None]
+        if len(detected) < 6:
+            return False
+        n_left = sum(1 for idx, _ in detected if idx < 5)
+        n_right = sum(1 for idx, _ in detected if idx >= 5)
+        if n_left < 2 or n_right < 2:
+            return False
+
+        # 1. Consistent black-key dimensions & smooth top-rail progression
+        widths: List[float] = []
+        heights: List[float] = []
+        top_ys: List[Tuple[int, float]] = []
+        ink_vals: List[float] = []
+        for idx, q in detected:
+            w_k = 0.5 * (float(np.linalg.norm(q[1] - q[0])) + float(np.linalg.norm(q[2] - q[3])))
+            h_k = 0.5 * (float(np.linalg.norm(q[3] - q[0])) + float(np.linalg.norm(q[2] - q[1])))
+            widths.append(w_k)
+            heights.append(h_k)
+            top_ys.append((BLACK_SPECS[idx][2], 0.5 * float(q[0, 1] + q[1, 1])))
+            c = q.mean(axis=0)
+            x0 = max(0, int(round(c[0] - 0.25 * w_k)))
+            x1 = min(_RECT_W, int(round(c[0] + 0.25 * w_k)) + 1)
+            y0 = max(0, int(round(c[1] - 0.25 * h_k)))
+            y1 = min(_RECT_H, int(round(c[1] + 0.25 * h_k)) + 1)
+            if x1 > x0 and y1 > y0:
+                ink_vals.append(float(np.median(rect_gray[y0:y1, x0:x1])))
+
+        med_w = float(np.median(widths))
+        med_h = float(np.median(heights))
+        if med_w < 8.0 or med_h < 40.0:
+            return False
+        if float(np.std(widths)) / med_w > 0.24 or float(np.std(heights)) / med_h > 0.24:
+            return False
+        # Top rail smoothness (per-station step <= 18 rectified px)
+        for i in range(len(top_ys) - 1):
+            ds = max(1, top_ys[i + 1][0] - top_ys[i][0])
+            if abs(top_ys[i + 1][1] - top_ys[i][1]) / float(ds) > 18.0:
+                return False
+
+        # 2. Candidate keyboard bounding box must lie inside actual camera frame with low skin (< 15%)
+        kx0 = max(0, int(round(_RECT_X0)))
+        kx1 = min(_RECT_W, int(round(_RECT_X1)))
+        ky0 = max(0, int(round(min(y for _, y in top_ys))))
+        ky1 = min(_RECT_H, int(round(max(y for _, y in top_ys) + _RECT_WHITE_H)))
+        if (kx1 - kx0) < 80 or (ky1 - ky0) < 60:
+            return False
+        kbd_in_frame = in_frame_mask[ky0:ky1, kx0:kx1]
+        if float(np.mean(kbd_in_frame)) < 0.78:
+            return False
+        kbd_skin_frac = float(np.mean(skin_mask[ky0:ky1, kx0:kx1]))
+        if kbd_skin_frac >= 0.15:
+            return False
+
+        # 3. White-paper apron & B-C/E-F white-gap contrast + neutral paper chroma
+        ink_med = float(np.median(ink_vals)) if ink_vals else 255.0
+        # Measure white apron strictly below each detected black key's actual bottom edge!
+        apron_gray_samples: List[np.ndarray] = []
+        apron_chroma_samples: List[np.ndarray] = []
+        for _idx, q in detected:
+            cx_k = float(q[:, 0].mean())
+            by_k = 0.5 * float(q[2, 1] + q[3, 1])
+            ax0 = max(0, int(round(cx_k - 0.6 * _RECT_WHITE_W)))
+            ax1 = min(_RECT_W, int(round(cx_k + 0.6 * _RECT_WHITE_W)))
+            ay0 = max(0, int(round(by_k + 12.0)))
+            ay1 = min(_RECT_H, int(round(by_k + 0.48 * _RECT_BLACK_H)))
+            if ax1 <= ax0 or ay1 <= ay0:
+                continue
+            ok = in_frame_mask[ay0:ay1, ax0:ax1] & (~skin_mask[ay0:ay1, ax0:ax1])
+            if int(np.sum(ok)) < 25:
+                continue
+            apron_gray_samples.append(rect_gray[ay0:ay1, ax0:ax1][ok])
+            patch_bgr = rect_bgr[ay0:ay1, ax0:ax1][ok].astype(np.int16)
+            apron_chroma_samples.append(patch_bgr.max(axis=1) - patch_bgr.min(axis=1))
+
+        if not apron_gray_samples:
+            return False
+        apron_all = np.concatenate(apron_gray_samples)
+        apron_med = float(np.median(apron_all))
+        chroma_med = float(np.median(np.concatenate(apron_chroma_samples)))
+        if apron_med < 95.0 or (apron_med - ink_med) < 55.0 or chroma_med > 58.0:
+            return False
+
+        # White-only gaps at j=4 (B3|C4), j=7 (E4|F4), j=11 (B4|C5) must also be bright white paper!
+        top_st = np.array([s for s, _ in top_ys], dtype=np.float64)
+        top_y_arr = np.array([y for _, y in top_ys], dtype=np.float64)
+        gap_samples: List[np.ndarray] = []
+        for g_j in (4, 7, 11):
+            gx = int(round(_RECT_X0 + g_j * _RECT_WHITE_W))
+            gy_top = float(np.interp(float(g_j), top_st, top_y_arr))
+            gx0, gx1 = max(0, gx - 5), min(_RECT_W, gx + 6)
+            gy0 = max(0, int(round(gy_top + 0.22 * med_h)))
+            gy1 = min(_RECT_H, int(round(gy_top + 0.78 * med_h)))
+            if gx1 <= gx0 or gy1 <= gy0:
+                continue
+            ok = in_frame_mask[gy0:gy1, gx0:gx1] & (~skin_mask[gy0:gy1, gx0:gx1])
+            if int(np.sum(ok)) >= 20:
+                gap_samples.append(rect_gray[gy0:gy1, gx0:gx1][ok])
+        if not gap_samples:
+            return False
+        gap_med = float(np.median(np.concatenate(gap_samples)))
+        if gap_med < 95.0 or (gap_med - ink_med) < 55.0:
+            return False
+
+        # 4. Curve-aligned 1D black-key 3-2-3-2 comb correlation across the keyboard!
+        n_cols = len(_COMB_3232_TEMPLATE)
+        xs_cols = np.arange(kx0, kx0 + n_cols, dtype=np.float64)
+        st_cols = (xs_cols - _RECT_X0) / _RECT_WHITE_W
+        y_mid_cols = np.interp(st_cols, top_st, top_y_arr) + 0.45 * med_h
+        band_offs = np.linspace(-0.20 * med_h, 0.20 * med_h, 9, dtype=np.float64)
+        ys_band = np.clip(np.round(y_mid_cols[None, :] + band_offs[:, None]).astype(np.int32), 0, _RECT_H - 1)
+        xs_band = np.broadcast_to(np.clip(xs_cols.astype(np.int32), 0, _RECT_W - 1)[None, :], ys_band.shape)
+        col_gray = rect_gray[ys_band, xs_band].mean(axis=0).astype(np.float64)
+        col_dark = np.clip(apron_med - col_gray, 0.0, None)
+        col_z = col_dark - float(col_dark.mean())
+        col_nrm = float(np.linalg.norm(col_z))
+        if col_nrm < 1e-3:
+            return False
+        comb_corr = float(np.dot(col_z / col_nrm, _COMB_3232_TEMPLATE))
+        if comb_corr < 0.55:
+            return False
+
+        return True
 
     # ------------------------------------------------------------------
     # Stage 1: Independent Per-Black-Key Detection & Subpixel Quad Fit
@@ -1611,9 +1837,21 @@ class IndividualKeyTracker:
         bk_quads_rect, bk_confs, bk_occ = self._detect_all_black_keys(darkness, paper_bg, skin_mask)
         n_bk_detected = sum(1 for q in bk_quads_rect if q is not None)
 
-        # If contour fallback detected < 4 black keys after rectification, hold instead
-        if source_mode == "contour_fallback" and n_bk_detected < 4:
-            return self._build_held_result(fw, fh, t0)
+        # Strict photometric + geometric validation for no-homography contour fallback
+        if source_mode == "contour_fallback":
+            in_frame_u8 = cv2.warpPerspective(
+                np.full((fh, fw), 255, dtype=np.uint8),
+                H_px_to_rect,
+                (_RECT_W, _RECT_H),
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            in_frame_mask = in_frame_u8 > 127
+            if not self._validate_contour_fallback_rect(
+                rect_bgr, rect_gray, skin_mask, in_frame_mask, bk_quads_rect
+            ):
+                return self._build_held_result(fw, fh, t0)
 
         # Stage 2: Piecewise Curved Top/Bottom Rails + 16 Independent White-Key Dividers
         top_pts, bot_pts, st_conf, st_occ = self._build_piecewise_rails_and_white_keys(
@@ -1675,6 +1913,28 @@ class IndividualKeyTracker:
                 raw_quads_px[midi] = mapped[idx].astype(np.float64)
 
         # Stage 3: Occlusion hold + Neighbor IDW + Temporal Smoothing
+        if source_mode == "contour_fallback":
+            # Verify raw fallback quads BEFORE polluting temporal smoothing state!
+            raw_devs = [
+                _quad_rms_error(q, prior_quads_px[m])
+                for m, q in raw_quads_px.items()
+                if q is not None
+            ]
+            if not raw_devs or max(raw_devs) > 45.0:
+                return self._build_held_result(fw, fh, t0)
+            for m, q in raw_quads_px.items():
+                if q is None:
+                    continue
+                if not _is_valid_convex_quad(q, min_area=25.0):
+                    return self._build_held_result(fw, fh, t0)
+                if (
+                    float(q[:, 0].min()) < -0.20 * fw
+                    or float(q[:, 0].max()) > 1.20 * fw
+                    or float(q[:, 1].min()) < -0.20 * fh
+                    or float(q[:, 1].max()) > 1.20 * fh
+                ):
+                    return self._build_held_result(fw, fh, t0)
+
         final_quads_px, final_confs, final_occ = self._recover_occluded_and_smooth(
             raw_quads_px, prior_quads_px, raw_confs, raw_occ
         )
@@ -1745,11 +2005,11 @@ class IndividualKeyTracker:
         return result
 
     def _build_held_result(self, fw: int, fh: int, t0: float) -> IndividualKeysResult:
-        """Return held previous polygons with decaying confidence when tracking is lost."""
+        """Briefly hold previous valid polygons on short dropout; return source_mode='none' when unlocked."""
         self._hold_frames += 1
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if self._prev_result is not None and self._hold_frames <= 45:
-            decay = max(0.30, 0.96 ** self._hold_frames)
+        if self._prev_result is not None and self._hold_frames <= 20:
+            decay = max(0.35, 0.94 ** self._hold_frames)
             held_keys: List[TrackedKeyPolygon] = []
             held_map: Dict[int, TrackedKeyPolygon] = {}
             locked = 0
@@ -1782,6 +2042,10 @@ class IndividualKeyTracker:
                 processing_ms=round(elapsed_ms, 3),
             )
 
+        # No active paper lock (or hold expired): clear stale state cleanly -> SEARCHING / 0/25
+        self._prev_result = None
+        self._prev_quads_px.clear()
+        self._prev_unoccluded_px.clear()
         return IndividualKeysResult(
             keys=[],
             keys_by_midi={},
@@ -1790,7 +2054,7 @@ class IndividualKeyTracker:
             bend_rms_px=0.0,
             bend_max_px=0.0,
             is_bent=False,
-            source_mode="held",
+            source_mode="none",
             processing_ms=round(elapsed_ms, 3),
         )
 

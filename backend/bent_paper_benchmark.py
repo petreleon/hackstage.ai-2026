@@ -495,6 +495,50 @@ def _print_table(title: str, rows: List[Tuple[str, Dict[str, float]]]) -> None:
         )
 
 
+def _synthesize_non_paper_negative_frames(width: int = 1280, height: int = 720) -> List[Tuple[str, np.ndarray]]:
+    """Synthesize adversarial non-paper webcam scenes (people/faces, office, blinds, noise)."""
+    rng = np.random.default_rng(42)
+    frames: List[Tuple[str, np.ndarray]] = []
+
+    # 1. People / faces / skin tones + dark vertical hair & clothing shadows in an office
+    face_room = np.full((height, width, 3), (175, 180, 185), dtype=np.uint8)
+    # Dark office monitor / chairs in background
+    cv2.rectangle(face_room, (60, 80), (420, 420), (40, 44, 52), -1)
+    cv2.rectangle(face_room, (860, 60), (1220, 380), (55, 58, 65), -1)
+    # Two skin-toned faces/torsos with dark vertical hair & shirt stripes
+    for cx in (460, 790):
+        cv2.ellipse(face_room, (cx, 320), (115, 145), 0, 0, 360, (132, 162, 212), -1)
+        cv2.ellipse(face_room, (cx, 600), (170, 150), 0, 0, 360, (52, 58, 68), -1)
+        # Hair / shadow vertical bars near face
+        for dx in (-95, -60, -25, 25, 60, 95):
+            cv2.rectangle(face_room, (cx + dx - 10, 210), (cx + dx + 10, 370), (28, 30, 36), -1)
+    frames.append(("people/faces", face_room))
+
+    # 2. Evenly-spaced dark vertical blinds / radiator stripes on bright white wall
+    blinds = np.full((height, width, 3), (232, 234, 236), dtype=np.uint8)
+    for k in range(14):
+        bx = 160 + k * 66
+        cv2.rectangle(blinds, (bx, 140), (bx + 36, 400), (25, 26, 28), -1)
+    frames.append(("window_blinds", blinds))
+
+    # 3. Dark office bookshelf / clutter on medium warm background
+    office = np.full((height, width, 3), (110, 128, 148), dtype=np.uint8)
+    for _ in range(28):
+        x0 = int(rng.integers(40, width - 100))
+        y0 = int(rng.integers(60, height - 220))
+        bw = int(rng.integers(18, 55))
+        bh = int(rng.integers(110, 240))
+        col = tuple(int(c) for c in rng.integers(15, 85, size=3))
+        cv2.rectangle(office, (x0, y0), (x0 + bw, y0 + bh), col, -1)
+    frames.append(("office_clutter", office))
+
+    # 4. Dark low-light room with random texture/noise
+    dark_noise = rng.integers(8, 52, size=(height, width, 3), dtype=np.uint8)
+    frames.append(("dark_noise", dark_noise))
+
+    return frames
+
+
 def run_benchmark() -> int:
     # 1. Synthetic A4 Suite
     synth_frame, synth_H, synth_dots = synthesize_a4_piano_frame(1280, 720)
@@ -534,7 +578,27 @@ def run_benchmark() -> int:
         f"keys_locked={res_occ.keys_locked}/25, occluded={occ_count}, C4 drift={c4_drift:.2f}px"
     )
 
-    # 3. Real HACKA_2 Webcam Recording Suite (180-deg rotated real camera!)
+    # 3. Non-Paper False-Lock Rejection Suite (H_norm_to_px=None on faces/blinds/office/noise)
+    ok_all = True
+    print("\n=== Non-Paper False-Lock Rejection (H_norm_to_px=None) ===")
+    for neg_name, neg_frame in _synthesize_non_paper_negative_frames(1280, 720):
+        neg_tr = IndividualKeyTracker(temporal_smoothing=False)
+        neg_res = neg_tr.update(neg_frame, None)
+        passed = (
+            neg_res.keys_locked == 0
+            and len(neg_res.keys) == 0
+            and (not neg_res.is_bent)
+            and neg_res.source_mode == "none"
+        )
+        status = "PASS" if passed else "FAIL"
+        print(
+            f"  {neg_name:<16} | keys_locked={neg_res.keys_locked:>2d}/25 | "
+            f"source_mode={neg_res.source_mode:<16} | is_bent={str(neg_res.is_bent):<5} | {status}"
+        )
+        if not passed:
+            ok_all = False
+
+    # 4. Real HACKA_2 Webcam Recording Suite (180-deg rotated real camera!)
     hacka2_dir = Path("/Users/teoteo/Desktop/HACKA_2")
     rec_path = hacka2_dir / "recordings" / "session_20261202_1815" / "raw_cam.mp4"
     real_rows: List[Tuple[str, Dict[str, float]]] = []
@@ -578,10 +642,9 @@ def run_benchmark() -> int:
         print("\n[Note] Real HACKA_2 recording not found; skipped real-video suite.")
 
     # Verification assertions
-    ok_all = True
     for suite_name, rows in (("synthetic", synth_rows), ("real", real_rows)):
         for mode_name, m in rows:
-            if mode_name in ("flat", "arch", "crease", "wave"):
+            if mode_name in ("flat", "arch", "crease", "wave", "arch (no-H fb)"):
                 acc = m["ind_hits"] / 25.0
                 if acc < 0.92:
                     print(f"[FAIL] {suite_name}/{mode_name}: hit accuracy {acc*100:.1f}% < 92%")

@@ -2,14 +2,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   CameraOff,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Maximize2,
   Minimize2,
   Moon,
   Radio,
   RefreshCw,
+  SlidersHorizontal,
   Sparkles,
-  Video,
   Wifi,
   WifiOff,
   X,
@@ -69,9 +71,20 @@ function quadToPointsAttr(quadNorm: Array<[number, number]>): string {
 }
 
 /**
+ * Compute horizontal polygon width in 0..1000 viewBox units so narrow/distorted quads
+ * cleanly suppress labels instead of overlapping adjacent text.
+ */
+function quadWidthViewBox(quadNorm: Array<[number, number]>): number {
+  const [tl, tr, br, bl] = quadNorm;
+  const topW = Math.hypot((tr[0] - tl[0]) * 1000, (tr[1] - tl[1]) * 1000);
+  const botW = Math.hypot((br[0] - bl[0]) * 1000, (br[1] - bl[1]) * 1000);
+  return (topW + botW) * 0.5;
+}
+
+/**
  * Compute clean label anchor inside a key quad:
  * - Black keys: geometric center
- * - White keys: lower 80% along the quad so labels sit clearly below adjacent black keys
+ * - White keys: lower 84% along the quad so labels sit clearly below adjacent black keys
  */
 function quadLabelPoint(key: TrackedKeyPolygon): [number, number] {
   const [tl, tr, br, bl] = key.quadNorm;
@@ -79,7 +92,7 @@ function quadLabelPoint(key: TrackedKeyPolygon): [number, number] {
   const topMidY = (tl[1] + tr[1]) * 0.5;
   const botMidX = (bl[0] + br[0]) * 0.5;
   const botMidY = (bl[1] + br[1]) * 0.5;
-  const t = key.isBlack ? 0.55 : 0.84;
+  const t = key.isBlack ? 0.54 : 0.84;
   return [(topMidX + (botMidX - topMidX) * t) * 1000, (topMidY + (botMidY - topMidY) * t) * 1000];
 }
 
@@ -96,6 +109,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
 }) => {
   const [urlInput, setUrlInput] = useState(status.wsUrl);
   const [expanded, setExpanded] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [webcamOn, setWebcamOn] = useState(false);
   const [webcamError, setWebcamError] = useState<string | null>(null);
   const [streamAspect, setStreamAspect] = useState<number>(16 / 9);
@@ -108,7 +122,6 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
     setUrlInput(status.wsUrl);
   }, [status.wsUrl]);
 
-  // Reset stream failure state whenever videoUrl changes
   useEffect(() => {
     setStreamFailed(false);
   }, [status.videoUrl]);
@@ -200,36 +213,27 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   const bendSim: PaperBendSim = status.bendSim ?? 'none';
   const sourceMode = status.sourceMode ?? (status.simulated ? 'sim' : 'camera');
 
-  const currentAspect = hasLiveMjpeg ? streamAspect : 297 / 210;
+  const currentAspect = hasLiveMjpeg ? streamAspect : 16 / 9;
   const viewportAspectStyle: React.CSSProperties = {
     aspectRatio: `${currentAspect}`,
   };
 
   return (
     <section
-      className={`pointer-events-auto absolute right-4 top-3.5 z-30 overflow-hidden rounded-2xl border border-white/15 bg-[#0a101f]/94 shadow-[0_22px_60px_rgba(0,0,0,0.72)] backdrop-blur-xl transition-[width] duration-200 ${
-        expanded ? 'w-[540px] max-w-[calc(100vw-2rem)]' : 'w-[340px]'
+      className={`pointer-events-auto absolute right-3 top-3 z-30 flex max-h-[calc(100%-24px)] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0a101f]/94 shadow-[0_18px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl transition-[width] duration-200 ${
+        expanded ? 'w-[520px] max-w-[calc(100vw-1.5rem)]' : 'w-[320px]'
       }`}
       aria-label="Paper Piano A4 Vision HUD"
     >
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-white/10 px-3.5 py-2.5">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 ring-1 ring-emerald-400/35">
-            <Cpu className="h-3.5 w-3.5 text-emerald-300" />
+      {/* Slim Header */}
+      <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-emerald-500/15 ring-1 ring-emerald-400/35">
+            <Cpu className="h-3 w-3 text-emerald-300" />
           </div>
-          <div className="min-w-0">
-            <div className="truncate text-xs font-semibold tracking-tight text-white">
-              Paper Piano A4 Vision · 25-Key Mesh
-            </div>
-            <div className="truncate font-mono text-[10px] text-slate-400">
-              {hasLiveMjpeg
-                ? `Live Backend · ${sourceMode === 'video' ? 'Demo Video' : 'Camera'} Stream`
-                : status.simulated
-                  ? 'Simulator · Individual Per-Key Geometry'
-                  : 'pian_a4_compact.pdf · Per-Key Tracker'}
-            </div>
-          </div>
+          <span className="truncate text-xs font-semibold tracking-tight text-white">
+            Paper Piano A4
+          </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -237,7 +241,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
             type="button"
             onClick={() => setExpanded((v) => !v)}
             className="flex h-6 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/10 hover:text-white"
-            title={expanded ? 'Compact HUD (340px)' : 'Expand Inspector (540px)'}
+            title={expanded ? 'Compact HUD (320px)' : 'Expand Inspector (520px)'}
             aria-label={expanded ? 'Compact HUD' : 'Expand HUD'}
           >
             {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
@@ -253,601 +257,652 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
         </div>
       </div>
 
-      {/* Live Telemetry Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-white/8 bg-white/[0.02] px-3.5 py-2">
-        <div className="flex items-center gap-1.5">
+      {/* Clean Single-Row / Wrapping Status Strip */}
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-white/8 bg-white/[0.02] px-3 py-1.5 font-mono text-[9.5px]">
+        <span
+          className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-bold tracking-wider ring-1 ${stateBadgeStyle(
+            status.state
+          )}`}
+        >
           <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10px] font-bold tracking-wider ring-1 ${stateBadgeStyle(
-              status.state
-            )}`}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                status.state === 'LOCKED'
-                  ? 'bg-emerald-400'
-                  : status.state === 'HOLD'
-                    ? 'bg-amber-400'
-                    : status.state === 'SEARCHING'
-                      ? 'bg-sky-400 animate-pulse'
-                      : 'bg-slate-400'
-              }`}
-            />
-            {status.state}
-          </span>
-
-          <span
-            className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold ring-1 ${
-              keysLocked >= totalKeys && totalKeys > 0
-                ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
-                : keysLocked > 0
-                  ? 'bg-amber-500/15 text-amber-200 ring-amber-400/35'
-                  : 'bg-white/[0.05] text-slate-400 ring-white/10'
+            className={`h-1.5 w-1.5 rounded-full ${
+              status.state === 'LOCKED'
+                ? 'bg-emerald-400'
+                : status.state === 'HOLD'
+                  ? 'bg-amber-400'
+                  : status.state === 'SEARCHING'
+                    ? 'bg-sky-400 animate-pulse'
+                    : 'bg-slate-400'
             }`}
-            title="Individually locked piano keys"
-          >
-            {keysLocked}/{totalKeys} keys
-          </span>
+          />
+          {status.state}
+        </span>
 
+        <span
+          className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ${
+            keysLocked >= totalKeys && totalKeys > 0
+              ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
+              : keysLocked > 0
+                ? 'bg-amber-500/15 text-amber-200 ring-amber-400/35'
+                : 'bg-white/[0.05] text-slate-400 ring-white/10'
+          }`}
+          title="Individually locked piano keys"
+        >
+          {keysLocked}/{totalKeys}
+        </span>
+
+        <span
+          className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ${
+            isBent
+              ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
+              : 'bg-emerald-500/12 text-emerald-300 ring-emerald-400/30'
+          }`}
+          title={
+            isBent
+              ? `Bent paper detected (RMS ${(status.bendRmsPx ?? 0).toFixed(1)}px, Max ${bendMaxPx.toFixed(1)}px)`
+              : 'Flat planar sheet'
+          }
+        >
+          {isBent ? `BENT ${bendMaxPx.toFixed(1)}px` : 'FLAT'}
+        </span>
+
+        {status.shadowModelLoaded && (
           <span
-            className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold ring-1 ${
-              isBent
-                ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
-                : 'bg-emerald-500/12 text-emerald-300 ring-emerald-400/30'
-            }`}
-            title={
-              isBent
-                ? `Non-planar bent sheet detected (RMS ${(status.bendRmsPx ?? 0).toFixed(1)}px, Max ${bendMaxPx.toFixed(1)}px)`
-                : 'Sheet planar within flat threshold'
-            }
+            className="inline-flex items-center gap-1 rounded-md bg-violet-500/20 px-1.5 py-0.5 font-semibold text-violet-200 ring-1 ring-violet-400/45"
+            title={`${status.shadowModel || 'BentContactShadowNet'} · ${(status.shadowLatencyMs ?? 0).toFixed(2)} ms/finger`}
           >
-            {isBent ? `BENT ${bendMaxPx.toFixed(1)}px` : 'FLAT'}
+            <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
+            ShadowNet
           </span>
-        </div>
+        )}
 
-        <div className="flex items-center gap-1.5 font-mono text-[10px] text-slate-300">
-          {status.shadowModelLoaded && (
-            <span
-              className="inline-flex items-center gap-1 rounded-md bg-violet-500/20 px-1.5 py-0.5 font-semibold text-violet-200 ring-1 ring-violet-400/45 shadow-[0_0_10px_rgba(167,139,250,0.22)]"
-              title={`${status.shadowModel || 'BentContactShadowNet'} · ${(status.shadowLatencyMs ?? 0).toFixed(2)} ms/finger`}
-            >
-              <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
-              ShadowNet
-            </span>
-          )}
-          <span className="rounded-md bg-white/[0.05] px-1.5 py-0.5 ring-1 ring-white/10">
-            {status.fps} FPS
-          </span>
-          {status.calibrated && (
-            <span
-              className="rounded-md bg-sky-500/15 px-1.5 py-0.5 text-sky-300 ring-1 ring-sky-400/30"
-              title="1-key C4 live calibration active"
-            >
-              C4 OK
-            </span>
-          )}
-        </div>
+        <span className="ml-auto rounded-md bg-white/[0.05] px-1.5 py-0.5 text-slate-300 ring-1 ring-white/10">
+          {status.fps} FPS
+        </span>
       </div>
 
-      {/* Live Video / Simulator Viewport + Exact 1:1 25-Key Polygon Overlay */}
-      <div className="relative p-3">
-        <div
-          style={viewportAspectStyle}
-          className="relative w-full overflow-hidden rounded-xl border border-white/12 bg-[#060a14]"
-        >
-          {/* Layer 1: Live MJPEG stream from Python backend OR optional Browser Webcam */}
-          {hasLiveMjpeg && status.videoUrl ? (
-            <img
-              src={status.videoUrl}
-              alt="Live Paper Piano Camera Feed"
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                  setStreamAspect(img.naturalWidth / img.naturalHeight);
-                }
-              }}
-              onError={() => setStreamFailed(true)}
-              className={`absolute inset-0 h-full w-full object-fill ${
-                status.darkModeBoost ? 'brightness-135 contrast-115' : ''
-              }`}
-            />
-          ) : webcamOn ? (
-            <video
-              ref={videoRef}
-              muted
-              playsInline
-              className={`absolute inset-0 h-full w-full object-cover opacity-65 ${
-                status.darkModeBoost ? 'brightness-140 contrast-120' : ''
-              }`}
-            />
-          ) : null}
-
-          {/* Layer 2: Exact 1:1 Individual 25-Key Polygon SVG Overlay */}
-          <svg
-            viewBox="0 0 1000 1000"
-            preserveAspectRatio="none"
-            className="pointer-events-none absolute inset-0 z-10 h-full w-full"
-            role="img"
-            aria-label="Individual 25-key bent-paper polygon overlay"
+      {/* Scrollable Inner Body (protects tight viewports when Controls drawer opens) */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {/* Live 16:9 Video / Simulator Viewport + Exact 1:1 25-Key Polygon Overlay */}
+        <div className="p-2">
+          <div
+            style={viewportAspectStyle}
+            className="relative w-full overflow-hidden rounded-xl border border-white/12 bg-[#060a14]"
           >
-            {/* Simulator A4 sheet backdrop & 4 corner fiducials when not streaming real MJPEG */}
-            {!hasLiveMjpeg && (
-              <g>
-                <rect
-                  x={10}
-                  y={10}
-                  width={980}
-                  height={980}
-                  rx={16}
-                  fill={webcamOn ? 'rgba(6, 10, 20, 0.35)' : 'rgba(13, 20, 38, 0.92)'}
-                  stroke={
-                    status.state === 'LOCKED'
-                      ? isBent
-                        ? 'rgba(251, 191, 36, 0.55)'
-                        : 'rgba(52, 211, 153, 0.5)'
-                      : 'rgba(148, 163, 184, 0.24)'
+            {/* Layer 1: Live MJPEG stream from Python backend OR optional Browser Webcam */}
+            {hasLiveMjpeg && status.videoUrl ? (
+              <img
+                src={status.videoUrl}
+                alt="Live Paper Piano Camera Feed"
+                onLoad={(e) => {
+                  const img = e.currentTarget;
+                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    setStreamAspect(img.naturalWidth / img.naturalHeight);
                   }
-                  strokeWidth={3}
-                />
+                }}
+                onError={() => setStreamFailed(true)}
+                className={`absolute inset-0 h-full w-full object-fill ${
+                  status.darkModeBoost ? 'brightness-135 contrast-115' : ''
+                }`}
+              />
+            ) : webcamOn ? (
+              <video
+                ref={videoRef}
+                muted
+                playsInline
+                className={`absolute inset-0 h-full w-full object-cover opacity-65 ${
+                  status.darkModeBoost ? 'brightness-140 contrast-120' : ''
+                }`}
+              />
+            ) : null}
 
-                {/* 4-dot homography guide frame */}
-                <rect
-                  x={SIM_CORNERS[0].x}
-                  y={SIM_CORNERS[0].y}
-                  width={SIM_CORNERS[1].x - SIM_CORNERS[0].x}
-                  height={SIM_CORNERS[2].y - SIM_CORNERS[0].y}
-                  fill="none"
-                  stroke={
-                    status.state === 'LOCKED'
-                      ? 'rgba(56, 189, 248, 0.25)'
-                      : 'rgba(148, 163, 184, 0.14)'
-                  }
-                  strokeDasharray="10 10"
-                  strokeWidth={2}
-                />
+            {/* Layer 2: Exact 1:1 Individual 25-Key Polygon SVG Overlay */}
+            <svg
+              viewBox="0 0 1000 1000"
+              preserveAspectRatio="none"
+              className="pointer-events-none absolute inset-0 z-10 h-full w-full"
+              role="img"
+              aria-label="Individual 25-key bent-paper polygon overlay"
+            >
+              {/* Simulator A4 sheet backdrop & 4 corner fiducials when not streaming real MJPEG */}
+              {!hasLiveMjpeg && (
+                <g>
+                  <rect
+                    x={12}
+                    y={12}
+                    width={976}
+                    height={976}
+                    rx={16}
+                    fill={webcamOn ? 'rgba(6, 10, 20, 0.35)' : 'rgba(13, 20, 38, 0.92)'}
+                    stroke={
+                      status.state === 'LOCKED'
+                        ? isBent
+                          ? 'rgba(251, 191, 36, 0.55)'
+                          : 'rgba(52, 211, 153, 0.5)'
+                        : 'rgba(148, 163, 184, 0.24)'
+                    }
+                    strokeWidth={3}
+                  />
 
-                {SIM_CORNERS.map((dot, idx) => {
-                  const detected = idx < status.dotsVisible;
-                  const fill =
-                    detected && status.state === 'LOCKED'
-                      ? '#34d399'
-                      : detected
-                        ? '#fbbf24'
-                        : '#475569';
-                  return (
-                    <g key={dot.label}>
-                      {detected && (
+                  <rect
+                    x={SIM_CORNERS[0].x}
+                    y={SIM_CORNERS[0].y}
+                    width={SIM_CORNERS[1].x - SIM_CORNERS[0].x}
+                    height={SIM_CORNERS[2].y - SIM_CORNERS[0].y}
+                    fill="none"
+                    stroke={
+                      status.state === 'LOCKED'
+                        ? 'rgba(56, 189, 248, 0.25)'
+                        : 'rgba(148, 163, 184, 0.14)'
+                    }
+                    strokeDasharray="10 10"
+                    strokeWidth={2}
+                  />
+
+                  {SIM_CORNERS.map((dot, idx) => {
+                    const detected = idx < status.dotsVisible;
+                    const fill =
+                      detected && status.state === 'LOCKED'
+                        ? '#34d399'
+                        : detected
+                          ? '#fbbf24'
+                          : '#475569';
+                    return (
+                      <g key={dot.label}>
+                        {detected && (
+                          <ellipse
+                            cx={dot.x}
+                            cy={dot.y}
+                            rx={22 / currentAspect}
+                            ry={22}
+                            fill="none"
+                            stroke={fill}
+                            strokeOpacity={0.4}
+                            strokeWidth={3}
+                          />
+                        )}
                         <ellipse
                           cx={dot.x}
                           cy={dot.y}
-                          rx={24 / currentAspect}
-                          ry={24}
-                          fill="none"
-                          stroke={fill}
-                          strokeOpacity={0.4}
-                          strokeWidth={3}
+                          rx={12 / currentAspect}
+                          ry={12}
+                          fill={fill}
                         />
-                      )}
-                      <ellipse cx={dot.x} cy={dot.y} rx={13 / currentAspect} ry={13} fill={fill} />
-                    </g>
-                  );
-                })}
-              </g>
-            )}
-
-            {/* 15 Individual White Key Polygons */}
-            {whiteTracked.map((k) => {
-              const active = activeKeys[k.midi];
-              const isWaiting = waitingSet.has(k.midi);
-              const pts = quadToPointsAttr(k.quadNorm);
-              const [lx, ly] = quadLabelPoint(k);
-
-              let fill = hasLiveMjpeg ? 'rgba(224, 242, 254, 0.14)' : 'rgba(241, 245, 249, 0.18)';
-              let stroke = 'rgba(125, 211, 252, 0.78)';
-              let strokeWidth = expanded ? 2.2 : 2.6;
-              let dash: string | undefined;
-
-              if (active) {
-                fill =
-                  active.hand === 'left'
-                    ? 'rgba(56, 189, 248, 0.68)'
-                    : 'rgba(52, 211, 153, 0.68)';
-                stroke = active.hand === 'left' ? '#e0f2fe' : '#d1fae5';
-                strokeWidth = 3.4;
-              } else if (isWaiting) {
-                fill = 'rgba(251, 191, 36, 0.34)';
-                stroke = '#fbbf24';
-                strokeWidth = 3.2;
-              } else if (k.occluded) {
-                fill = 'rgba(245, 158, 11, 0.16)';
-                stroke = '#f59e0b';
-                dash = '10 7';
-              }
-
-              return (
-                <g key={k.midi}>
-                  <polygon
-                    points={pts}
-                    fill={fill}
-                    stroke={stroke}
-                    strokeWidth={strokeWidth}
-                    strokeLinejoin="round"
-                    strokeDasharray={dash}
-                  />
-                  <text
-                    x={lx}
-                    y={ly}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    fill={active ? '#020617' : isWaiting ? '#fef3c7' : '#e2e8f0'}
-                    fontSize={expanded ? 22 : 25}
-                    fontWeight={700}
-                    fontFamily="ui-monospace, SFMono-Regular, monospace"
-                  >
-                    {k.noteName}
-                  </text>
+                      </g>
+                    );
+                  })}
                 </g>
-              );
-            })}
+              )}
 
-            {/* 10 Individual Black Key Polygons (rendered above white keys) */}
-            {blackTracked.map((k) => {
-              const active = activeKeys[k.midi];
-              const isWaiting = waitingSet.has(k.midi);
-              const pts = quadToPointsAttr(k.quadNorm);
-              const [lx, ly] = quadLabelPoint(k);
+              {/* 15 Individual White Key Polygons */}
+              {whiteTracked.map((k) => {
+                const active = activeKeys[k.midi];
+                const isWaiting = waitingSet.has(k.midi);
+                const pts = quadToPointsAttr(k.quadNorm);
+                const widthVb = quadWidthViewBox(k.quadNorm);
+                const showLabel = keysLocked > 0 && widthVb >= 26;
+                const [lx, ly] = quadLabelPoint(k);
+                const fontSize = Math.max(11, Math.min(expanded ? 17 : 18, widthVb * 0.44));
 
-              let fill = hasLiveMjpeg ? 'rgba(30, 27, 75, 0.56)' : 'rgba(15, 23, 42, 0.88)';
-              let stroke = 'rgba(167, 139, 250, 0.9)';
-              let strokeWidth = expanded ? 2.2 : 2.6;
-              let dash: string | undefined;
+                let fill = hasLiveMjpeg ? 'rgba(224, 242, 254, 0.14)' : 'rgba(241, 245, 249, 0.18)';
+                let stroke = 'rgba(125, 211, 252, 0.78)';
+                let strokeWidth = expanded ? 2 : 2.4;
+                let dash: string | undefined;
 
-              if (active) {
-                fill =
-                  active.hand === 'left'
-                    ? 'rgba(14, 165, 233, 0.82)'
-                    : 'rgba(16, 185, 129, 0.82)';
-                stroke = '#ffffff';
-                strokeWidth = 3.4;
-              } else if (isWaiting) {
-                fill = 'rgba(217, 119, 6, 0.72)';
-                stroke = '#fde68a';
-                strokeWidth = 3.2;
-              } else if (k.occluded) {
-                fill = 'rgba(120, 53, 15, 0.55)';
-                stroke = '#f59e0b';
-                dash = '8 6';
-              }
+                if (active) {
+                  fill =
+                    active.hand === 'left'
+                      ? 'rgba(56, 189, 248, 0.68)'
+                      : 'rgba(52, 211, 153, 0.68)';
+                  stroke = active.hand === 'left' ? '#e0f2fe' : '#d1fae5';
+                  strokeWidth = 3.2;
+                } else if (isWaiting) {
+                  fill = 'rgba(251, 191, 36, 0.34)';
+                  stroke = '#fbbf24';
+                  strokeWidth = 3;
+                } else if (k.occluded) {
+                  fill = 'rgba(245, 158, 11, 0.16)';
+                  stroke = '#f59e0b';
+                  dash = '10 7';
+                }
 
-              return (
-                <g key={k.midi}>
-                  <polygon
-                    points={pts}
-                    fill={fill}
-                    stroke={stroke}
-                    strokeWidth={strokeWidth}
-                    strokeLinejoin="round"
-                    strokeDasharray={dash}
-                  />
-                  <text
-                    x={lx}
-                    y={ly}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    fill={active ? '#ffffff' : '#ddd6fe'}
-                    fontSize={expanded ? 17 : 19}
-                    fontWeight={700}
-                    fontFamily="ui-monospace, SFMono-Regular, monospace"
-                  >
-                    {k.noteName.replace(/\d+$/, '')}
-                  </text>
-                </g>
-              );
-            })}
+                return (
+                  <g key={k.midi}>
+                    <polygon
+                      points={pts}
+                      fill={fill}
+                      stroke={stroke}
+                      strokeWidth={strokeWidth}
+                      strokeLinejoin="round"
+                      strokeDasharray={dash}
+                    />
+                    {showLabel && (
+                      <text
+                        x={lx}
+                        y={ly}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fill={active ? '#020617' : isWaiting ? '#fef3c7' : '#e2e8f0'}
+                        stroke={active ? 'none' : 'rgba(6, 10, 20, 0.88)'}
+                        strokeWidth={active ? 0 : 3}
+                        paintOrder="stroke"
+                        fontSize={fontSize}
+                        fontWeight={700}
+                        fontFamily="ui-monospace, SFMono-Regular, monospace"
+                      >
+                        {k.noteName}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
 
-            {/* Live / Simulated Fingertip Contact Dots + Contact-Shadow Ring/Intensity Meter */}
-            {status.activeFingers.map((finger) => {
-              const fx =
-                typeof finger.xNorm === 'number'
-                  ? finger.xNorm * 1000
-                  : ((16 + finger.u * A4_CANVAS_W_MM) / 297) * 1000;
-              const fy =
-                typeof finger.yNorm === 'number'
-                  ? finger.yNorm * 1000
-                  : ((16 + finger.v * A4_CANVAS_H_MM) / 210) * 1000;
+              {/* 10 Individual Black Key Polygons (rendered above white keys) */}
+              {blackTracked.map((k) => {
+                const active = activeKeys[k.midi];
+                const isWaiting = waitingSet.has(k.midi);
+                const pts = quadToPointsAttr(k.quadNorm);
+                const widthVb = quadWidthViewBox(k.quadNorm);
+                const showLabel = keysLocked > 0 && widthVb >= 26;
+                const [lx, ly] = quadLabelPoint(k);
+                const fontSize = Math.max(10, Math.min(expanded ? 13 : 14, widthVb * 0.46));
 
-              const shadowProb =
-                typeof finger.shadowProb === 'number'
-                  ? Math.max(0, Math.min(1, finger.shadowProb))
-                  : null;
-              const shadowIntensity =
-                typeof finger.shadowIntensity === 'number'
-                  ? Math.max(0, Math.min(1, finger.shadowIntensity))
-                  : shadowProb;
+                let fill = hasLiveMjpeg ? 'rgba(30, 27, 75, 0.56)' : 'rgba(15, 23, 42, 0.88)';
+                let stroke = 'rgba(167, 139, 250, 0.9)';
+                let strokeWidth = expanded ? 2 : 2.4;
+                let dash: string | undefined;
 
-              const outerRy = finger.pressed ? 24 : 17;
-              const innerRy = 8.5;
-              const shadowRy = outerRy + 10 + (shadowIntensity ?? 0) * 10;
-              const meterRy = outerRy + 6;
-              // Approximate circumference of aspect-corrected ellipse via Ramanujan formula
-              const meterRx = meterRy / currentAspect;
-              const hApprox = Math.pow(meterRx - meterRy, 2) / Math.pow(meterRx + meterRy, 2);
-              const meterCirc =
-                Math.PI *
-                (meterRx + meterRy) *
-                (1 + (3 * hApprox) / (10 + Math.sqrt(4 - 3 * hApprox)));
-              const meterFill = shadowProb !== null ? Math.max(0.06, shadowProb) * meterCirc : 0;
-              const ringColor =
-                shadowProb !== null && shadowProb >= 0.5
-                  ? '#34d399'
-                  : shadowProb !== null && shadowProb >= 0.25
-                    ? '#c084fc'
-                    : '#38bdf8';
+                if (active) {
+                  fill =
+                    active.hand === 'left'
+                      ? 'rgba(14, 165, 233, 0.82)'
+                      : 'rgba(16, 185, 129, 0.82)';
+                  stroke = '#ffffff';
+                  strokeWidth = 3.2;
+                } else if (isWaiting) {
+                  fill = 'rgba(217, 119, 6, 0.72)';
+                  stroke = '#fde68a';
+                  strokeWidth = 3;
+                } else if (k.occluded) {
+                  fill = 'rgba(120, 53, 15, 0.55)';
+                  stroke = '#f59e0b';
+                  dash = '8 6';
+                }
 
-              return (
-                <g key={finger.id}>
-                  {/* Contact-shadow intensity umbra halo */}
-                  {shadowIntensity !== null && shadowIntensity > 0.05 && (
+                return (
+                  <g key={k.midi}>
+                    <polygon
+                      points={pts}
+                      fill={fill}
+                      stroke={stroke}
+                      strokeWidth={strokeWidth}
+                      strokeLinejoin="round"
+                      strokeDasharray={dash}
+                    />
+                    {showLabel && (
+                      <text
+                        x={lx}
+                        y={ly}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fill={active ? '#ffffff' : '#ddd6fe'}
+                        stroke="rgba(6, 10, 20, 0.9)"
+                        strokeWidth={2.5}
+                        paintOrder="stroke"
+                        fontSize={fontSize}
+                        fontWeight={700}
+                        fontFamily="ui-monospace, SFMono-Regular, monospace"
+                      >
+                        {k.noteName.replace(/\d+$/, '')}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+
+              {/* Live / Simulated Fingertip Contact Dots + Contact-Shadow Ring/Intensity Meter */}
+              {status.activeFingers.map((finger) => {
+                const fx =
+                  typeof finger.xNorm === 'number'
+                    ? finger.xNorm * 1000
+                    : ((16 + finger.u * A4_CANVAS_W_MM) / 297) * 1000;
+                const fy =
+                  typeof finger.yNorm === 'number'
+                    ? finger.yNorm * 1000
+                    : ((16 + finger.v * A4_CANVAS_H_MM) / 210) * 1000;
+
+                const shadowProb =
+                  typeof finger.shadowProb === 'number'
+                    ? Math.max(0, Math.min(1, finger.shadowProb))
+                    : null;
+                const shadowIntensity =
+                  typeof finger.shadowIntensity === 'number'
+                    ? Math.max(0, Math.min(1, finger.shadowIntensity))
+                    : shadowProb;
+
+                const outerRy = finger.pressed ? 24 : 17;
+                const innerRy = 8.5;
+                const shadowRy = outerRy + 10 + (shadowIntensity ?? 0) * 10;
+                const meterRy = outerRy + 6;
+                const meterRx = meterRy / currentAspect;
+                const hApprox = Math.pow(meterRx - meterRy, 2) / Math.pow(meterRx + meterRy, 2);
+                const meterCirc =
+                  Math.PI *
+                  (meterRx + meterRy) *
+                  (1 + (3 * hApprox) / (10 + Math.sqrt(4 - 3 * hApprox)));
+                const meterFill = shadowProb !== null ? Math.max(0.06, shadowProb) * meterCirc : 0;
+                const ringColor =
+                  shadowProb !== null && shadowProb >= 0.5
+                    ? '#34d399'
+                    : shadowProb !== null && shadowProb >= 0.25
+                      ? '#c084fc'
+                      : '#38bdf8';
+
+                return (
+                  <g key={finger.id}>
+                    {shadowIntensity !== null && shadowIntensity > 0.05 && (
+                      <ellipse
+                        cx={fx}
+                        cy={fy}
+                        rx={shadowRy / currentAspect}
+                        ry={shadowRy}
+                        fill={
+                          finger.pressed
+                            ? `rgba(16, 185, 129, ${(0.12 + shadowIntensity * 0.22).toFixed(2)})`
+                            : `rgba(167, 139, 250, ${(0.1 + shadowIntensity * 0.2).toFixed(2)})`
+                        }
+                      />
+                    )}
+
+                    {shadowProb !== null && (
+                      <>
+                        <ellipse
+                          cx={fx}
+                          cy={fy}
+                          rx={meterRx}
+                          ry={meterRy}
+                          fill="none"
+                          stroke="rgba(148, 163, 184, 0.28)"
+                          strokeWidth={2.4}
+                        />
+                        <ellipse
+                          cx={fx}
+                          cy={fy}
+                          rx={meterRx}
+                          ry={meterRy}
+                          fill="none"
+                          stroke={ringColor}
+                          strokeWidth={3.2}
+                          strokeLinecap="round"
+                          strokeDasharray={`${meterFill.toFixed(1)} ${meterCirc.toFixed(1)}`}
+                        />
+                      </>
+                    )}
+
                     <ellipse
                       cx={fx}
                       cy={fy}
-                      rx={shadowRy / currentAspect}
-                      ry={shadowRy}
-                      fill={
-                        finger.pressed
-                          ? `rgba(16, 185, 129, ${(0.12 + shadowIntensity * 0.22).toFixed(2)})`
-                          : `rgba(167, 139, 250, ${(0.1 + shadowIntensity * 0.2).toFixed(2)})`
-                      }
+                      rx={outerRy / currentAspect}
+                      ry={outerRy}
+                      fill={finger.pressed ? 'rgba(52, 211, 153, 0.34)' : 'rgba(56, 189, 248, 0.24)'}
+                      stroke={finger.pressed ? '#6ee7b7' : '#38bdf8'}
+                      strokeWidth={3}
                     />
-                  )}
+                    <ellipse
+                      cx={fx}
+                      cy={fy}
+                      rx={innerRy / currentAspect}
+                      ry={innerRy}
+                      fill={finger.pressed ? '#34d399' : '#38bdf8'}
+                    />
 
-                  {/* ShadowNet contact probability arc meter */}
-                  {shadowProb !== null && (
-                    <>
-                      <ellipse
-                        cx={fx}
-                        cy={fy}
-                        rx={meterRx}
-                        ry={meterRy}
-                        fill="none"
-                        stroke="rgba(148, 163, 184, 0.28)"
-                        strokeWidth={2.4}
-                      />
-                      <ellipse
-                        cx={fx}
-                        cy={fy}
-                        rx={meterRx}
-                        ry={meterRy}
-                        fill="none"
-                        stroke={ringColor}
-                        strokeWidth={3.2}
-                        strokeLinecap="round"
-                        strokeDasharray={`${meterFill.toFixed(1)} ${meterCirc.toFixed(1)}`}
-                      />
-                    </>
-                  )}
+                    {expanded && shadowProb !== null && (
+                      <text
+                        x={fx}
+                        y={fy - shadowRy - 8}
+                        textAnchor="middle"
+                        fill={ringColor}
+                        stroke="rgba(6, 10, 20, 0.9)"
+                        strokeWidth={3}
+                        paintOrder="stroke"
+                        fontSize={17}
+                        fontWeight={700}
+                        fontFamily="ui-monospace, SFMono-Regular, monospace"
+                      >
+                        {Math.round(shadowProb * 100)}%
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+            </svg>
 
-                  {/* Core fingertip contact ring & dot */}
-                  <ellipse
-                    cx={fx}
-                    cy={fy}
-                    rx={outerRy / currentAspect}
-                    ry={outerRy}
-                    fill={finger.pressed ? 'rgba(52, 211, 153, 0.34)' : 'rgba(56, 189, 248, 0.24)'}
-                    stroke={finger.pressed ? '#6ee7b7' : '#38bdf8'}
-                    strokeWidth={3}
-                  />
-                  <ellipse
-                    cx={fx}
-                    cy={fy}
-                    rx={innerRy / currentAspect}
-                    ry={innerRy}
-                    fill={finger.pressed ? '#34d399' : '#38bdf8'}
-                  />
-
-                  {/* Optional probability readout in expanded inspector */}
-                  {expanded && shadowProb !== null && (
-                    <text
-                      x={fx}
-                      y={fy - shadowRy - 8}
-                      textAnchor="middle"
-                      fill={ringColor}
-                      fontSize={18}
-                      fontWeight={700}
-                      fontFamily="ui-monospace, SFMono-Regular, monospace"
-                    >
-                      {Math.round(shadowProb * 100)}%
-                    </text>
-                  )}
-                </g>
-              );
-            })}
-          </svg>
-
-          {/* Subtle top-left badge over viewport */}
-          <div className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1.5">
-            {hasLiveMjpeg && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/85 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-white shadow">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
-                LIVE
-              </span>
-            )}
-            {bendSim !== 'none' && (
-              <span className="rounded-full bg-amber-500/85 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-slate-950 shadow">
-                WARP: {bendSim}
-              </span>
-            )}
-          </div>
-        </div>
-
-        {webcamError && (
-          <div className="mt-2 rounded-lg bg-amber-500/12 px-2.5 py-1.5 text-[10px] text-amber-200 ring-1 ring-amber-400/25">
-            {webcamError}
-          </div>
-        )}
-      </div>
-
-      {/* Controls */}
-      <div className="space-y-2.5 border-t border-white/10 bg-[#080d19]/92 px-3.5 py-3">
-        {/* Source Switcher (visible when Python WS backend is connected) */}
-        {isWsConnected && (
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-              <Video className="h-3 w-3 text-sky-400" />
-              Source
-            </span>
-            <div className="grid grid-cols-2 gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-0.5">
-              <button
-                type="button"
-                onClick={() => onSendCommand('set_source', 'camera')}
-                className={`rounded-md px-2.5 py-1 text-[10px] font-semibold transition ${
-                  sourceMode === 'camera'
-                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Live Cam
-              </button>
-              <button
-                type="button"
-                onClick={() => onSendCommand('set_source', 'recording')}
-                className={`rounded-md px-2.5 py-1 text-[10px] font-semibold transition ${
-                  sourceMode === 'video'
-                    ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/45'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Demo Video
-              </button>
+            {/* Minimal Top-Left Live / Warp Pill inside Video */}
+            <div className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1.5">
+              {hasLiveMjpeg && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/85 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-white shadow">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
+                  LIVE
+                </span>
+              )}
+              {bendSim !== 'none' && (
+                <span className="rounded-full bg-amber-500/85 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-slate-950 shadow">
+                  WARP: {bendSim}
+                </span>
+              )}
             </div>
           </div>
-        )}
 
-        {/* Bend Deformation Test Controls (Flat / Arch / Crease / Wave) */}
-        <div className="flex items-center justify-between gap-2">
-          <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-            Bend Test
-          </span>
-          <div className="grid flex-1 grid-cols-4 gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-0.5">
-            {BEND_OPTIONS.map((opt) => {
-              const active = bendSim === opt.id;
-              return (
+          {webcamError && (
+            <div className="mt-1.5 rounded-lg bg-amber-500/12 px-2.5 py-1 text-[10px] text-amber-200 ring-1 ring-amber-400/25">
+              {webcamError}
+            </div>
+          )}
+        </div>
+
+        {/* ONE Compact Bottom Action Bar (clean default PiP footprint) */}
+        <div className="flex items-center justify-between gap-1.5 border-t border-white/10 bg-[#080d19]/92 px-2.5 py-2">
+          {/* Source Toggle (Live Cam / Demo) when WS connected, else quick Connect button */}
+          <div className="flex min-w-0 items-center gap-1.5">
+            {isWsConnected ? (
+              <div className="flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5">
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => onSendCommand('set_bend_sim', opt.id)}
-                  className={`rounded-md py-1 text-[10px] font-semibold transition ${
-                    active
-                      ? opt.id === 'none'
-                        ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/45'
-                        : 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/50'
-                      : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                  onClick={() => onSendCommand('set_source', 'camera')}
+                  className={`whitespace-nowrap rounded-md px-2 py-1 text-[10px] font-semibold transition ${
+                    sourceMode === 'camera'
+                      ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {opt.label}
+                  Live Cam
                 </button>
-              );
-            })}
+                <button
+                  type="button"
+                  onClick={() => onSendCommand('set_source', 'recording')}
+                  className={`whitespace-nowrap rounded-md px-2 py-1 text-[10px] font-semibold transition ${
+                    sourceMode === 'video'
+                      ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/45'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Demo
+                </button>
+              </div>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => {
+                if (isWsConnected) {
+                  onDisconnect();
+                } else {
+                  onConnect(urlInput);
+                }
+              }}
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-[10.5px] font-semibold transition ${
+                isWsConnected
+                  ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/40 hover:bg-rose-500/30'
+                  : 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30'
+              }`}
+              title={isWsConnected ? 'Disconnect Python vision backend' : `Connect to ${urlInput}`}
+            >
+              {isWsConnected ? (
+                <>
+                  <WifiOff className="h-3 w-3" />
+                  <span>Stop</span>
+                </>
+              ) : (
+                <>
+                  <Wifi className="h-3 w-3" />
+                  <span>Connect</span>
+                </>
+              )}
+            </button>
           </div>
-        </div>
 
-        {/* Action Row: Reset Keys / Sim Lock / Browser Cam / Dark Boost */}
-        <div className="grid grid-cols-4 gap-1.5">
+          {/* Collapsible Controls Drawer Toggle */}
           <button
             type="button"
-            onClick={() => onSendCommand('reset_keys')}
-            className="flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1.5 text-[10px] font-semibold text-slate-300 transition hover:bg-white/10 hover:text-white"
-            title="Reset individual key tracker polygons"
-          >
-            <RefreshCw className="h-3 w-3 text-sky-300" />
-            <span>Reset</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onToggleSimulated(!status.simulated)}
-            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
-              status.simulated
-                ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+            onClick={() => setControlsOpen((v) => !v)}
+            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition ${
+              controlsOpen
+                ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
                 : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
             }`}
-            title="Toggle Demo Paper-Cam Simulator"
+            aria-expanded={controlsOpen}
           >
-            <Sparkles className="h-3 w-3" />
-            <span>Sim</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void toggleWebcam()}
-            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
-              webcamOn
-                ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-            title="Toggle local browser webcam preview"
-          >
-            {webcamOn ? <CameraOff className="h-3 w-3" /> : <Camera className="h-3 w-3" />}
-            <span>Cam</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSendCommand('set_dark_boost', !status.darkModeBoost)}
-            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
-              status.darkModeBoost
-                ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-            }`}
-            title="Toggle low-light dark-room boost"
-          >
-            <Moon className="h-3 w-3" />
-            <span>Dark</span>
-          </button>
-        </div>
-
-        {/* WebSocket Backend Connector */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (isWsConnected) {
-              onDisconnect();
-            } else {
-              onConnect(urlInput);
-            }
-          }}
-          className="flex items-center gap-1.5"
-        >
-          <div className="relative flex-1">
-            <Radio className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="ws://localhost:8765"
-              className="w-full rounded-lg border border-white/10 bg-white/[0.04] py-1.5 pl-7 pr-2 font-mono text-[10px] text-slate-200 placeholder-slate-500 outline-none transition focus:border-sky-400/50"
-            />
-          </div>
-          <button
-            type="submit"
-            className={`flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
-              isWsConnected
-                ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/40 hover:bg-rose-500/30'
-                : 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30'
-            }`}
-          >
-            {isWsConnected ? (
-              <>
-                <WifiOff className="h-3 w-3" />
-                <span>Stop</span>
-              </>
+            <SlidersHorizontal className="h-3 w-3" />
+            <span>Controls</span>
+            {controlsOpen ? (
+              <ChevronUp className="h-3 w-3" />
             ) : (
-              <>
-                <Wifi className="h-3 w-3" />
-                <span>Link</span>
-              </>
+              <ChevronDown className="h-3 w-3" />
             )}
           </button>
-        </form>
+        </div>
+
+        {/* Collapsible Secondary Dev Controls Drawer (hidden by default for clean filming) */}
+        {controlsOpen && (
+          <div className="space-y-2.5 border-t border-white/10 bg-[#070b15]/96 px-3 py-2.5">
+            {/* Bend Deformation Test Controls */}
+            <div className="flex items-center justify-between gap-2">
+              <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Bend Test
+              </span>
+              <div className="grid flex-1 grid-cols-4 gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-0.5">
+                {BEND_OPTIONS.map((opt) => {
+                  const active = bendSim === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onSendCommand('set_bend_sim', opt.id)}
+                      className={`rounded-md py-1 text-[10px] font-semibold transition ${
+                        active
+                          ? opt.id === 'none'
+                            ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/45'
+                            : 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/50'
+                          : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Action Row: Reset / Sim / Browser Cam / Dark Boost */}
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onSendCommand('reset_keys')}
+                className="flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1.5 text-[10px] font-semibold text-slate-300 transition hover:bg-white/10 hover:text-white"
+                title="Reset individual key tracker polygons"
+              >
+                <RefreshCw className="h-3 w-3 text-sky-300" />
+                <span>Reset</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onToggleSimulated(!status.simulated)}
+                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
+                  status.simulated
+                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+                title="Toggle Demo Paper-Cam Simulator"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>Sim</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void toggleWebcam()}
+                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
+                  webcamOn
+                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+                title="Toggle local browser webcam preview"
+              >
+                {webcamOn ? <CameraOff className="h-3 w-3" /> : <Camera className="h-3 w-3" />}
+                <span>Cam</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onSendCommand('set_dark_boost', !status.darkModeBoost)}
+                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
+                  status.darkModeBoost
+                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+                title="Toggle low-light dark-room boost"
+              >
+                <Moon className="h-3 w-3" />
+                <span>Dark</span>
+              </button>
+            </div>
+
+            {/* WebSocket URL Input */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (isWsConnected) {
+                  onDisconnect();
+                } else {
+                  onConnect(urlInput);
+                }
+              }}
+              className="flex items-center gap-1.5"
+            >
+              <div className="relative flex-1">
+                <Radio className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="ws://localhost:8765"
+                  className="w-full rounded-lg border border-white/10 bg-white/[0.04] py-1.5 pl-7 pr-2 font-mono text-[10px] text-slate-200 placeholder-slate-500 outline-none transition focus:border-sky-400/50"
+                />
+              </div>
+              <button
+                type="submit"
+                className={`flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[10.5px] font-semibold transition ${
+                  isWsConnected
+                    ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/40 hover:bg-rose-500/30'
+                    : 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30'
+                }`}
+              >
+                {isWsConnected ? 'Stop' : 'Link'}
+              </button>
+            </form>
+          </div>
+        )}
       </div>
     </section>
   );

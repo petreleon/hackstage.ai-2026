@@ -683,13 +683,17 @@ export const App: React.FC = () => {
           onStartPlay={handleTogglePlay}
         />
 
-        {/* Subtle HACKA_2 Guided Lyric Phrase Cue (top-center when playing, clear of bottom Wait pill) */}
+        {/* Subtle HACKA_2 Guided Lyric Phrase Cue (top-center, clears right-hand PaperCamHud) */}
         {activeSong.source === 'hacka2' &&
           activeLyric &&
           snapshot.isPlaying &&
           snapshot.playMode !== 'freeplay' && (
-            <div className="pointer-events-none absolute inset-x-0 top-3.5 z-20 flex justify-center px-4">
-              <div className="rounded-full border border-emerald-400/30 bg-[#091121]/82 px-4 py-1 text-xs font-medium tracking-wide text-emerald-200 shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md">
+            <div
+              className={`pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center px-4 transition-[padding] duration-200 ${
+                paperHudOpen ? 'pr-[348px]' : ''
+              }`}
+            >
+              <div className="max-w-[360px] truncate rounded-full border border-emerald-400/30 bg-[#091121]/85 px-4 py-1 text-xs font-medium tracking-wide text-emerald-200 shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md">
                 ♪ {activeLyric}
               </div>
             </div>

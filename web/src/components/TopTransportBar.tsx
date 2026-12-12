@@ -125,6 +125,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
 }) => {
   const [tempoPopoverOpen, setTempoPopoverOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [hoverInfo, setHoverInfo] = useState<{ pct: number; time: number } | null>(null);
   const tempoRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef<HTMLDivElement>(null);
   const scrubberRef = useRef<HTMLDivElement>(null);
@@ -155,30 +156,39 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
 
   const duration = Math.max(0.1, song.duration);
   const progressPct = Math.max(0, Math.min(100, (currentTime / duration) * 100));
-  const loopStartPct = loopStart !== null ? Math.max(0, Math.min(100, (loopStart / duration) * 100)) : null;
-  const loopEndPct = loopEnd !== null ? Math.max(0, Math.min(100, (loopEnd / duration) * 100)) : null;
+  const loopStartPct =
+    loopStart !== null ? Math.max(0, Math.min(100, (loopStart / duration) * 100)) : null;
+  const loopEndPct =
+    loopEnd !== null ? Math.max(0, Math.min(100, (loopEnd / duration) * 100)) : null;
   const hasLoop = loopStart !== null || loopEnd !== null;
   const effectiveBpm = Math.round(song.bpm * tempoScale);
   const tempoPct = Math.round(tempoScale * 100);
 
-  const seekFromClientX = (clientX: number) => {
+  const clientXToRatio = (clientX: number): number | null => {
     const el = scrubberRef.current;
-    if (!el) return;
+    if (!el) return null;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    onSeek(ratio * duration);
+    if (rect.width <= 0) return null;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   };
 
   const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     draggingScrubRef.current = true;
     e.currentTarget.setPointerCapture(e.pointerId);
-    seekFromClientX(e.clientX);
+    const ratio = clientXToRatio(e.clientX);
+    if (ratio !== null) {
+      onSeek(ratio * duration);
+      setHoverInfo({ pct: ratio * 100, time: ratio * duration });
+    }
   };
 
   const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingScrubRef.current) return;
-    seekFromClientX(e.clientX);
+    const ratio = clientXToRatio(e.clientX);
+    if (ratio === null) return;
+    setHoverInfo({ pct: ratio * 100, time: ratio * duration });
+    if (draggingScrubRef.current) {
+      onSeek(ratio * duration);
+    }
   };
 
   const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -197,497 +207,554 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
           : 'bg-slate-500';
 
   return (
-    <header className="relative z-30 flex h-16 shrink-0 select-none items-center justify-between gap-3 border-b border-white/10 bg-[#0a0f1d]/92 px-3.5 backdrop-blur-xl lg:px-4">
-      {/* Subtle bottom accent hairline */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-gradient-to-r from-sky-500/20 via-emerald-400/25 to-sky-500/20" />
-
-      {/* LEFT: Brand + Song Picker */}
-      <div className="flex min-w-0 items-center gap-2.5">
-        <div className="flex items-center gap-2">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400/25 via-cyan-500/15 to-emerald-400/25 ring-1 ring-white/15 shadow-[0_0_16px_rgba(56,189,248,0.18)]">
-            <Music className="h-4 w-4 text-emerald-300" />
-          </div>
-          <div className="hidden leading-tight xl:block">
-            <div className="flex items-center gap-1.5 text-[13px] font-semibold tracking-tight text-slate-100">
-              <span>PaperSynthesia</span>
-              <span className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-300 ring-1 ring-white/10">
-                A4 F3–F5
+    <header className="relative z-30 flex shrink-0 select-none flex-col border-b border-white/10 bg-[#0a0f1d]/94 backdrop-blur-xl">
+      {/* ROW 1: Primary Transport & Controls (52px, zero-overlap flex geometry) */}
+      <div className="flex h-[52px] w-full items-center justify-between gap-2 px-3">
+        {/* LEFT: Compact Brand + Song Picker (flex-1 min-w-0 so it truncates cleanly without ever colliding) */}
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400/25 via-cyan-500/15 to-emerald-400/25 ring-1 ring-white/15 shadow-[0_0_14px_rgba(56,189,248,0.16)]">
+              <Music className="h-4 w-4 text-emerald-300" />
+            </div>
+            <div className="hidden items-center gap-1.5 xl:flex">
+              <span className="whitespace-nowrap text-[13px] font-semibold tracking-tight text-slate-100">
+                PaperSynthesia
+              </span>
+              <span className="whitespace-nowrap rounded bg-white/8 px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-sky-300 ring-1 ring-white/10">
+                A4
               </span>
             </div>
-            <div className="text-[10px] text-slate-400">HACKA_2 Vision Studio</div>
           </div>
+
+          <div className="h-5 w-px shrink-0 bg-white/10" />
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenSongLibrary();
+            }}
+            className="group flex min-w-0 max-w-[240px] flex-1 items-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1 text-left transition hover:border-sky-400/40 hover:bg-white/[0.08]"
+            title={`${song.title} · ${effectiveBpm} BPM — Open Song Library`}
+          >
+            <ListMusic className="h-3.5 w-3.5 shrink-0 text-sky-400 transition group-hover:text-emerald-300" />
+            <div className="min-w-0 flex-1 overflow-hidden">
+              <div className="truncate text-xs font-semibold leading-tight text-slate-100">
+                {song.title}
+              </div>
+              <div className="truncate font-mono text-[10px] leading-tight text-slate-400">
+                {effectiveBpm} BPM · {song.difficulty}
+              </div>
+            </div>
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400 transition group-hover:text-slate-200" />
+          </button>
         </div>
 
-        <div className="h-7 w-px bg-white/10" />
-
-        <button
-          type="button"
-          onClick={(e) => {
-            e.currentTarget.blur();
-            onOpenSongLibrary();
-          }}
-          className="group flex max-w-[200px] items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-left transition hover:border-sky-400/40 hover:bg-white/[0.08] lg:max-w-[235px]"
-          title="Open Song Library & MIDI Import"
-        >
-          <ListMusic className="h-4 w-4 shrink-0 text-sky-400 transition group-hover:text-emerald-300" />
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-xs font-semibold text-slate-100">{song.title}</div>
-            <div className="flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
-              <span>{effectiveBpm} BPM</span>
-              <span>·</span>
-              <span className="truncate">{song.difficulty}</span>
-            </div>
-          </div>
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400 transition group-hover:text-slate-200" />
-        </button>
-      </div>
-
-      {/* CENTER: Transport + Tempo + Scrubber + A-B Loop */}
-      <div className="flex min-w-0 flex-1 items-center justify-center gap-2.5 px-1">
-        {/* Restart + Play/Pause */}
+        {/* CENTER: Transport Cluster + Compact Tempo Pill + Mode Selector (strictly shrink-0) */}
         <div className="flex shrink-0 items-center gap-1.5">
+          {/* Restart */}
           <button
             type="button"
             onClick={(e) => {
               e.currentTarget.blur();
               onRestart();
             }}
-            className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 transition hover:border-white/20 hover:bg-white/10 hover:text-white"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 transition hover:border-white/20 hover:bg-white/10 hover:text-white"
             title="Restart song (R)"
             aria-label="Restart song"
           >
-            <RotateCcw className="h-4 w-4" />
+            <RotateCcw className="h-3.5 w-3.5" />
           </button>
 
+          {/* Play / Pause */}
           <button
             type="button"
             onClick={(e) => {
               e.currentTarget.blur();
               onTogglePlay();
             }}
-            className={`flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold tracking-wide transition ${
+            className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 text-xs font-semibold tracking-wide transition ${
               isPlaying
-                ? 'bg-gradient-to-r from-sky-500 to-emerald-400 text-slate-950 shadow-[0_0_20px_rgba(52,211,153,0.45)] hover:brightness-110'
-                : 'bg-gradient-to-r from-emerald-400 to-cyan-400 text-slate-950 shadow-[0_0_18px_rgba(56,189,248,0.4)] hover:brightness-110'
+                ? 'bg-gradient-to-r from-sky-500 to-emerald-400 text-slate-950 shadow-[0_0_18px_rgba(52,211,153,0.42)] hover:brightness-110'
+                : 'bg-gradient-to-r from-emerald-400 to-cyan-400 text-slate-950 shadow-[0_0_16px_rgba(56,189,248,0.38)] hover:brightness-110'
             }`}
             title="Play / Pause (Space)"
             aria-label={isPlaying ? 'Pause' : 'Play'}
           >
-            {isPlaying ? <Pause className="h-3.5 w-3.5 fill-current" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+            {isPlaying ? (
+              <Pause className="h-3.5 w-3.5 fill-current" />
+            ) : (
+              <Play className="h-3.5 w-3.5 fill-current" />
+            )}
             <span>{isPlaying ? 'Pause' : 'Play'}</span>
           </button>
-        </div>
 
-        {/* Tempo Control */}
-        <div ref={tempoRef} className="relative shrink-0">
-          <div className="flex items-center rounded-xl border border-white/10 bg-white/[0.04] p-0.5">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onTempoChange(Math.max(0.5, Math.round((tempoScale - 0.1) * 100) / 100));
-              }}
-              className="flex h-7 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/10 hover:text-white"
-              title="Decrease tempo (-10%)"
-              aria-label="Decrease tempo"
-            >
-              <Minus className="h-3 w-3" />
-            </button>
+          {/* Compact Tempo Pill opening stepper + slider popover */}
+          <div ref={tempoRef} className="relative shrink-0">
             <button
               type="button"
               onClick={(e) => {
                 e.currentTarget.blur();
                 setTempoPopoverOpen((v) => !v);
               }}
-              className="flex h-7 items-center gap-1 rounded-lg px-1.5 font-mono text-[11px] font-semibold text-slate-200 transition hover:bg-white/10"
+              className={`flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 font-mono text-[11px] font-semibold transition ${
+                tempoPopoverOpen || tempoPct !== 100
+                  ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
+                  : 'border-white/10 bg-white/[0.04] text-slate-200 hover:border-white/20 hover:bg-white/10'
+              }`}
               title="Adjust playback speed (50%–150%)"
+              aria-label="Playback speed"
             >
-              <Gauge className="h-3 w-3 text-sky-400" />
+              <Gauge className="h-3.5 w-3.5 text-sky-400" />
               <span>{tempoPct}%</span>
             </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onTempoChange(Math.min(1.5, Math.round((tempoScale + 0.1) * 100) / 100));
-              }}
-              className="flex h-7 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/10 hover:text-white"
-              title="Increase tempo (+10%)"
-              aria-label="Increase tempo"
-            >
-              <Plus className="h-3 w-3" />
-            </button>
-          </div>
 
-          {tempoPopoverOpen && (
-            <div className="absolute left-1/2 top-11 z-50 w-56 -translate-x-1/2 rounded-2xl border border-white/15 bg-[#0e1526]/95 p-3.5 shadow-2xl backdrop-blur-xl">
-              <div className="mb-2 flex items-center justify-between text-xs">
-                <span className="font-medium text-slate-300">Playback Speed</span>
-                <span className="font-mono font-semibold text-sky-300">
-                  {tempoPct}% ({effectiveBpm} BPM)
-                </span>
-              </div>
-              <input
-                type="range"
-                min={50}
-                max={150}
-                step={5}
-                value={tempoPct}
-                onChange={(e) => onTempoChange(Number(e.target.value) / 100)}
-                className="studio-slider w-full"
-              />
-              <div className="mt-2.5 grid grid-cols-4 gap-1">
-                {[0.5, 0.75, 1, 1.25].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => onTempoChange(preset)}
-                    className={`rounded-lg py-1 font-mono text-[11px] transition ${
-                      Math.abs(tempoScale - preset) < 0.01
-                        ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
-                        : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'
-                    }`}
-                  >
-                    {Math.round(preset * 100)}%
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Timeline Scrubber + A-B Loop */}
-        <div className="hidden min-w-[170px] max-w-[330px] flex-1 items-center gap-2 md:flex">
-          <span className="w-9 shrink-0 text-right font-mono text-[11px] text-slate-300">
-            {formatTime(currentTime)}
-          </span>
-
-          <div
-            ref={scrubberRef}
-            onPointerDown={handleScrubPointerDown}
-            onPointerMove={handleScrubPointerMove}
-            onPointerUp={handleScrubPointerUp}
-            className="group relative flex h-7 flex-1 cursor-pointer items-center"
-            title="Click or drag to seek"
-          >
-            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-              {/* Loop range highlight */}
-              {loopStartPct !== null && loopEndPct !== null && loopEndPct > loopStartPct && (
-                <div
-                  className="absolute inset-y-0 bg-amber-400/35"
-                  style={{
-                    left: `${loopStartPct}%`,
-                    width: `${loopEndPct - loopStartPct}%`,
-                  }}
-                />
-              )}
-              {/* Played progress */}
-              <div
-                className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-sky-400 to-emerald-400"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-
-            {/* Loop A / B markers */}
-            {loopStartPct !== null && (
-              <div
-                className="pointer-events-none absolute top-1 h-5 w-0.5 bg-amber-300"
-                style={{ left: `${loopStartPct}%` }}
-              />
-            )}
-            {loopEndPct !== null && (
-              <div
-                className="pointer-events-none absolute top-1 h-5 w-0.5 bg-amber-300"
-                style={{ left: `${loopEndPct}%` }}
-              />
-            )}
-
-            {/* Scrubber thumb */}
-            <div
-              className="pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/70 bg-emerald-300 shadow-[0_0_10px_rgba(52,211,153,0.85)] transition-transform group-hover:scale-110"
-              style={{ left: `${progressPct}%` }}
-            />
-          </div>
-
-          <span className="w-9 shrink-0 font-mono text-[11px] text-slate-400">
-            {formatTime(duration)}
-          </span>
-
-          {/* A-B Loop buttons */}
-          <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-white/10 bg-white/[0.03] p-0.5">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onSetLoopA();
-              }}
-              className={`flex h-6 w-6 items-center justify-center rounded font-mono text-[10px] font-bold transition ${
-                loopStart !== null
-                  ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-400/50'
-                  : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
-              }`}
-              title="Set Loop Start (A) at current time"
-            >
-              A
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onSetLoopB();
-              }}
-              className={`flex h-6 w-6 items-center justify-center rounded font-mono text-[10px] font-bold transition ${
-                loopEnd !== null
-                  ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-400/50'
-                  : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
-              }`}
-              title="Set Loop End (B) at current time"
-            >
-              B
-            </button>
-            {hasLoop && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onClearLoop();
-                }}
-                className="flex h-6 w-5 items-center justify-center rounded text-amber-300/80 transition hover:bg-white/10 hover:text-white"
-                title="Clear A-B Loop"
-                aria-label="Clear loop"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* RIGHT: Modes + Hands + Settings + Paper Cam HUD */}
-      <div className="flex shrink-0 items-center gap-2">
-        {/* Segmented Mode Selector */}
-        <div
-          className="flex items-center rounded-xl border border-white/10 bg-white/[0.04] p-0.5"
-          role="group"
-          aria-label="Play mode"
-        >
-          {MODES.map((m) => {
-            const active = playMode === m.id;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onPlayModeChange(m.id);
-                }}
-                title={m.hint}
-                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                  active
-                    ? 'bg-gradient-to-r from-sky-500/25 to-emerald-500/25 text-white shadow-inner ring-1 ring-white/20'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {m.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Left / Right Hand Toggles */}
-        <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] p-0.5">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleHand('left');
-            }}
-            className={`flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold transition ${
-              activeHands.left
-                ? 'bg-sky-400/25 text-sky-300 ring-1 ring-sky-400/60 shadow-[0_0_10px_rgba(56,189,248,0.28)]'
-                : 'text-slate-500 hover:bg-white/5 hover:text-slate-300'
-            }`}
-            title="Toggle Left Hand (Cyan)"
-            aria-label="Toggle Left Hand"
-          >
-            L
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleHand('right');
-            }}
-            className={`flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold transition ${
-              activeHands.right
-                ? 'bg-emerald-400/25 text-emerald-300 ring-1 ring-emerald-400/60 shadow-[0_0_10px_rgba(52,211,153,0.28)]'
-                : 'text-slate-500 hover:bg-white/5 hover:text-slate-300'
-            }`}
-            title="Toggle Right Hand (Emerald)"
-            aria-label="Toggle Right Hand"
-          >
-            R
-          </button>
-        </div>
-
-        {/* Audio & Display Settings Popover */}
-        <div ref={settingsRef} className="relative">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              setSettingsOpen((v) => !v);
-            }}
-            className={`flex h-9 w-9 items-center justify-center rounded-xl border transition ${
-              settingsOpen
-                ? 'border-sky-400/50 bg-sky-500/15 text-sky-200'
-                : 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-white/20 hover:bg-white/10 hover:text-white'
-            }`}
-            title="Audio & Visual Settings"
-            aria-label="Audio & Visual Settings"
-          >
-            <SlidersHorizontal className="h-4 w-4" />
-          </button>
-
-          {settingsOpen && (
-            <div className="absolute right-0 top-11 z-50 w-72 rounded-2xl border border-white/15 bg-[#0d1424]/96 p-4 shadow-2xl backdrop-blur-xl">
-              <div className="mb-3 flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Sound & Stage
-                </span>
-                {midiDevices.length > 0 && (
-                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-400/30">
-                    MIDI Ready
-                  </span>
-                )}
-              </div>
-
-              {/* Volume */}
-              <div className="mb-3.5">
-                <div className="mb-1.5 flex items-center justify-between text-xs text-slate-300">
-                  <span className="flex items-center gap-1.5">
-                    {volume === 0 ? (
-                      <VolumeX className="h-3.5 w-3.5 text-slate-400" />
-                    ) : (
-                      <Volume2 className="h-3.5 w-3.5 text-sky-400" />
-                    )}
-                    Master Volume
-                  </span>
-                  <span className="font-mono text-[11px] text-slate-400">
-                    {Math.round(volume * 100)}%
+            {tempoPopoverOpen && (
+              <div className="absolute left-1/2 top-10 z-50 w-60 -translate-x-1/2 rounded-2xl border border-white/15 bg-[#0e1526]/96 p-3.5 shadow-2xl backdrop-blur-xl">
+                <div className="mb-2.5 flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-300">Playback Speed</span>
+                  <span className="font-mono font-semibold text-sky-300">
+                    {tempoPct}% · {effectiveBpm} BPM
                   </span>
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={Math.round(volume * 100)}
-                  onChange={(e) => onVolumeChange(Number(e.target.value) / 100)}
-                  className="studio-slider w-full"
-                />
-              </div>
 
-              {/* Piano Timbre */}
-              <div className="mb-3.5">
-                <div className="mb-1.5 text-xs text-slate-300">Piano Timbre</div>
-                <div className="grid grid-cols-3 gap-1 rounded-xl bg-white/5 p-1">
-                  {TIMBRES.map((t) => (
+                <div className="mb-2.5 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onTempoChange(Math.max(0.5, Math.round((tempoScale - 0.1) * 100) / 100))
+                    }
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Decrease tempo 10%"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <input
+                    type="range"
+                    min={50}
+                    max={150}
+                    step={5}
+                    value={tempoPct}
+                    onChange={(e) => onTempoChange(Number(e.target.value) / 100)}
+                    className="studio-slider flex-1"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onTempoChange(Math.min(1.5, Math.round((tempoScale + 0.1) * 100) / 100))
+                    }
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Increase tempo 10%"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1">
+                  {[0.5, 0.75, 1, 1.25].map((preset) => (
                     <button
-                      key={t.id}
+                      key={preset}
                       type="button"
-                      onClick={() => onTimbreChange(t.id)}
-                      className={`rounded-lg py-1.5 text-xs font-medium transition ${
-                        timbre === t.id
-                          ? 'bg-sky-500/25 text-white ring-1 ring-sky-400/50'
-                          : 'text-slate-400 hover:text-slate-200'
+                      onClick={() => onTempoChange(preset)}
+                      className={`rounded-lg py-1 font-mono text-[11px] transition ${
+                        Math.abs(tempoScale - preset) < 0.01
+                          ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                          : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'
                       }`}
                     >
-                      {t.label}
+                      {Math.round(preset * 100)}%
                     </button>
                   ))}
                 </div>
               </div>
+            )}
+          </div>
 
-              {/* Toggles */}
-              <div className="space-y-1.5 border-t border-white/10 pt-3">
-                {[
-                  { label: 'Sustain Pedal', checked: sustain, onToggle: onToggleSustain },
-                  { label: 'Metronome Click', checked: metronome, onToggle: onToggleMetronome },
-                  { label: 'Note Labels (C4, D4)', checked: showNoteLabels, onToggle: onToggleNoteLabels },
-                  { label: 'Finger Numbers (1–5)', checked: showFingerNumbers, onToggle: onToggleFingerNumbers },
-                  { label: 'PC Keyboard Hints', checked: showPcShortcuts, onToggle: onTogglePcShortcuts },
-                ].map((item) => (
-                  <button
-                    key={item.label}
-                    type="button"
-                    onClick={item.onToggle}
-                    className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-slate-200 transition hover:bg-white/5"
-                  >
-                    <span>{item.label}</span>
-                    <span
-                      className={`flex h-5 w-9 items-center rounded-full p-0.5 transition ${
-                        item.checked ? 'bg-emerald-500/75 justify-end' : 'bg-white/15 justify-start'
-                      }`}
-                    >
-                      <span className="h-4 w-4 rounded-full bg-white shadow" />
-                    </span>
-                  </button>
-                ))}
-              </div>
-
-              {/* Loop indicator hint */}
-              {hasLoop && (
-                <div className="mt-3 flex items-center justify-between rounded-lg bg-amber-400/10 px-2.5 py-1.5 text-[11px] text-amber-200 ring-1 ring-amber-400/25">
-                  <span className="flex items-center gap-1.5">
-                    <Repeat className="h-3 w-3" />
-                    Loop {loopStart !== null ? formatTime(loopStart) : '—'} →{' '}
-                    {loopEnd !== null ? formatTime(loopEnd) : '—'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={onClearLoop}
-                    className="font-semibold text-amber-300 hover:underline"
-                  >
-                    Clear
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
+          {/* Mode Segmented Pill */}
+          <div
+            className="flex shrink-0 items-center rounded-xl border border-white/10 bg-white/[0.04] p-0.5"
+            role="group"
+            aria-label="Play mode"
+          >
+            {MODES.map((m) => {
+              const active = playMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onPlayModeChange(m.id);
+                  }}
+                  title={m.hint}
+                  className={`whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                    active
+                      ? 'bg-gradient-to-r from-sky-500/25 to-emerald-500/25 text-white shadow-inner ring-1 ring-white/20'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {/* Paper Piano Camera HUD Toggle */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.currentTarget.blur();
-            onTogglePaperHud();
-          }}
-          className={`flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition ${
-            paperHudOpen
-              ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 shadow-[0_0_16px_rgba(52,211,153,0.18)]'
-              : 'border-white/10 bg-white/[0.04] text-slate-200 hover:border-white/20 hover:bg-white/10'
-          }`}
-          title="Toggle Paper Piano A4 Vision HUD"
-        >
-          <span className={`h-2 w-2 shrink-0 rounded-full ${paperDotClass}`} />
-          <Camera className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-          <span className="hidden sm:inline">
-            {paperSimulated ? 'Paper Sim' : 'Paper Cam'}
-          </span>
-          {paperState !== 'DISCONNECTED' && (
-            <span
-              className={`hidden rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ring-1 lg:inline ${
-                paperIsBent
-                  ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
-                  : 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
+        {/* RIGHT: L/R Hands + Settings + Paper Cam HUD Toggle (strictly shrink-0) */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {/* Left / Right Hand Toggles */}
+          <div className="flex shrink-0 items-center gap-0.5 rounded-xl border border-white/10 bg-white/[0.04] p-0.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleHand('left');
+              }}
+              className={`flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold transition ${
+                activeHands.left
+                  ? 'bg-sky-400/25 text-sky-300 ring-1 ring-sky-400/60 shadow-[0_0_10px_rgba(56,189,248,0.28)]'
+                  : 'text-slate-500 hover:bg-white/5 hover:text-slate-300'
               }`}
+              title="Toggle Left Hand (Cyan)"
+              aria-label="Toggle Left Hand"
             >
-              {paperIsBent ? 'BENT' : `${paperKeysLocked}/${paperTotalKeys}`}
-            </span>
-          )}
-        </button>
+              L
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleHand('right');
+              }}
+              className={`flex h-7 w-7 items-center justify-center rounded-lg text-xs font-bold transition ${
+                activeHands.right
+                  ? 'bg-emerald-400/25 text-emerald-300 ring-1 ring-emerald-400/60 shadow-[0_0_10px_rgba(52,211,153,0.28)]'
+                  : 'text-slate-500 hover:bg-white/5 hover:text-slate-300'
+              }`}
+              title="Toggle Right Hand (Emerald)"
+              aria-label="Toggle Right Hand"
+            >
+              R
+            </button>
+          </div>
+
+          {/* Audio & Stage Settings Popover */}
+          <div ref={settingsRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setSettingsOpen((v) => !v);
+              }}
+              className={`flex h-8 w-8 items-center justify-center rounded-xl border transition ${
+                settingsOpen
+                  ? 'border-sky-400/50 bg-sky-500/15 text-sky-200'
+                  : 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-white/20 hover:bg-white/10 hover:text-white'
+              }`}
+              title="Audio, Display & Loop Settings"
+              aria-label="Audio & Visual Settings"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+
+            {settingsOpen && (
+              <div className="absolute right-0 top-10 z-50 w-72 rounded-2xl border border-white/15 bg-[#0d1424]/96 p-4 shadow-2xl backdrop-blur-xl">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    Sound & Stage
+                  </span>
+                  {midiDevices.length > 0 && (
+                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-400/30">
+                      MIDI Ready
+                    </span>
+                  )}
+                </div>
+
+                {/* Volume */}
+                <div className="mb-3.5">
+                  <div className="mb-1.5 flex items-center justify-between text-xs text-slate-300">
+                    <span className="flex items-center gap-1.5">
+                      {volume === 0 ? (
+                        <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5 text-sky-400" />
+                      )}
+                      Master Volume
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      {Math.round(volume * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={Math.round(volume * 100)}
+                    onChange={(e) => onVolumeChange(Number(e.target.value) / 100)}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                {/* Piano Timbre */}
+                <div className="mb-3.5">
+                  <div className="mb-1.5 text-xs text-slate-300">Piano Timbre</div>
+                  <div className="grid grid-cols-3 gap-1 rounded-xl bg-white/5 p-1">
+                    {TIMBRES.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => onTimbreChange(t.id)}
+                        className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                          timbre === t.id
+                            ? 'bg-sky-500/25 text-white ring-1 ring-sky-400/50'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Toggles */}
+                <div className="space-y-1.5 border-t border-white/10 pt-3">
+                  {[
+                    { label: 'Sustain Pedal', checked: sustain, onToggle: onToggleSustain },
+                    { label: 'Metronome Click', checked: metronome, onToggle: onToggleMetronome },
+                    {
+                      label: 'Note Labels (C4, D4)',
+                      checked: showNoteLabels,
+                      onToggle: onToggleNoteLabels,
+                    },
+                    {
+                      label: 'Finger Numbers (1–5)',
+                      checked: showFingerNumbers,
+                      onToggle: onToggleFingerNumbers,
+                    },
+                    {
+                      label: 'PC Keyboard Hints',
+                      checked: showPcShortcuts,
+                      onToggle: onTogglePcShortcuts,
+                    },
+                  ].map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      onClick={item.onToggle}
+                      className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-slate-200 transition hover:bg-white/5"
+                    >
+                      <span>{item.label}</span>
+                      <span
+                        className={`flex h-5 w-9 items-center rounded-full p-0.5 transition ${
+                          item.checked
+                            ? 'justify-end bg-emerald-500/75'
+                            : 'justify-start bg-white/15'
+                        }`}
+                      >
+                        <span className="h-4 w-4 rounded-full bg-white shadow" />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                {/* A-B Loop Controls inside Settings */}
+                <div className="mt-3 border-t border-white/10 pt-3">
+                  <div className="mb-2 flex items-center justify-between text-[11px] text-slate-300">
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <Repeat className="h-3.5 w-3.5 text-amber-300" />
+                      A-B Section Loop
+                    </span>
+                    <span className="font-mono text-[10px] text-amber-200/80">
+                      {hasLoop
+                        ? `${loopStart !== null ? formatTime(loopStart) : '—'} → ${
+                            loopEnd !== null ? formatTime(loopEnd) : '—'
+                          }`
+                        : 'Off'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={onSetLoopA}
+                      className="rounded-lg bg-white/6 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:bg-amber-500/20 hover:text-amber-200"
+                    >
+                      Set A
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onSetLoopB}
+                      className="rounded-lg bg-white/6 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:bg-amber-500/20 hover:text-amber-200"
+                    >
+                      Set B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClearLoop}
+                      disabled={!hasLoop}
+                      className="rounded-lg bg-white/6 py-1.5 text-[11px] font-semibold text-slate-300 transition hover:bg-white/12 disabled:opacity-40"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Paper Piano Camera HUD Toggle */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onTogglePaperHud();
+            }}
+            className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 text-xs font-semibold transition ${
+              paperHudOpen
+                ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 shadow-[0_0_16px_rgba(52,211,153,0.18)]'
+                : 'border-white/10 bg-white/[0.04] text-slate-200 hover:border-white/20 hover:bg-white/10'
+            }`}
+            title="Toggle Paper Piano A4 Vision HUD"
+          >
+            <span className={`h-2 w-2 shrink-0 rounded-full ${paperDotClass}`} />
+            <Camera className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+            <span>{paperSimulated ? 'Paper Sim' : 'Paper Cam'}</span>
+            {paperState !== 'DISCONNECTED' && (
+              <span
+                className={`hidden rounded px-1.5 py-0.5 font-mono text-[9px] font-bold ring-1 xl:inline ${
+                  paperIsBent
+                    ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
+                    : 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
+                }`}
+              >
+                {paperIsBent ? 'BENT' : `${paperKeysLocked}/${paperTotalKeys}`}
+              </span>
+            )}
+          </button>
+        </div>
       </div>
+
+      {/* ROW 2: Slim Full-Width Synthesia Timeline Scrubber Strip (24px) */}
+      <div className="relative flex h-[24px] w-full items-center gap-2.5 border-t border-white/[0.06] bg-[#070b15]/88 px-3">
+        <span className="w-8 shrink-0 text-right font-mono text-[10px] tabular-nums text-slate-300">
+          {formatTime(currentTime)}
+        </span>
+
+        {/* Spacious Interactive Progress Scrubber */}
+        <div
+          ref={scrubberRef}
+          onPointerDown={handleScrubPointerDown}
+          onPointerMove={handleScrubPointerMove}
+          onPointerUp={handleScrubPointerUp}
+          onPointerLeave={() => {
+            if (!draggingScrubRef.current) setHoverInfo(null);
+          }}
+          className="group relative flex h-full flex-1 cursor-pointer items-center"
+          title="Click or drag anywhere to seek"
+        >
+          <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/10 transition-[height] group-hover:h-2">
+            {/* A-B Loop Range Highlight */}
+            {loopStartPct !== null && loopEndPct !== null && loopEndPct > loopStartPct && (
+              <div
+                className="absolute inset-y-0 bg-amber-400/40"
+                style={{
+                  left: `${loopStartPct}%`,
+                  width: `${loopEndPct - loopStartPct}%`,
+                }}
+              />
+            )}
+            {/* Played Progress Fill */}
+            <div
+              className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-sky-400 to-emerald-400"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+
+          {/* Loop A / B Ticks */}
+          {loopStartPct !== null && (
+            <div
+              className="pointer-events-none absolute top-1 h-4 w-0.5 bg-amber-300"
+              style={{ left: `${loopStartPct}%` }}
+            />
+          )}
+          {loopEndPct !== null && (
+            <div
+              className="pointer-events-none absolute top-1 h-4 w-0.5 bg-amber-300"
+              style={{ left: `${loopEndPct}%` }}
+            />
+          )}
+
+          {/* Hover Time Tooltip */}
+          {hoverInfo && (
+            <div
+              className="pointer-events-none absolute top-6 z-40 -translate-x-1/2 rounded-md border border-white/15 bg-[#0b1120]/95 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-200 shadow-lg"
+              style={{ left: `${Math.max(3, Math.min(97, hoverInfo.pct))}%` }}
+            >
+              {formatTime(hoverInfo.time)}
+            </div>
+          )}
+
+          {/* Glowing Scrubber Thumb */}
+          <div
+            className="pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/80 bg-emerald-300 shadow-[0_0_10px_rgba(52,211,153,0.9)] transition-transform group-hover:scale-115"
+            style={{ left: `${progressPct}%` }}
+          />
+        </div>
+
+        <span className="w-8 shrink-0 font-mono text-[10px] tabular-nums text-slate-400">
+          {formatTime(duration)}
+        </span>
+
+        {/* Compact A-B Loop Mini-Buttons */}
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onSetLoopA();
+            }}
+            className={`flex h-4.5 w-5 items-center justify-center rounded font-mono text-[9.5px] font-bold transition ${
+              loopStart !== null
+                ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-400/50'
+                : 'bg-white/[0.05] text-slate-400 hover:bg-white/10 hover:text-slate-200'
+            }`}
+            title="Set Loop Start (A) at current time"
+          >
+            A
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onSetLoopB();
+            }}
+            className={`flex h-4.5 w-5 items-center justify-center rounded font-mono text-[9.5px] font-bold transition ${
+              loopEnd !== null
+                ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-400/50'
+                : 'bg-white/[0.05] text-slate-400 hover:bg-white/10 hover:text-slate-200'
+            }`}
+            title="Set Loop End (B) at current time"
+          >
+            B
+          </button>
+          {hasLoop && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onClearLoop();
+              }}
+              className="flex h-4.5 w-4.5 items-center justify-center rounded bg-amber-500/15 text-amber-300 transition hover:bg-amber-500/25 hover:text-white"
+              title="Clear A-B Loop"
+              aria-label="Clear loop"
+            >
+              <X className="h-2.5 w-2.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Subtle bottom studio hairline */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-gradient-to-r from-sky-500/20 via-emerald-400/25 to-sky-500/20" />
     </header>
   );
 };
