@@ -4,8 +4,12 @@ A Synthesia-style interactive web studio, real-time bent-paper computer-vision b
 
 ## Project Structure
 
-- **`web/`** — React 19 + TypeScript + Vite 6 + Tailwind v4 Synthesia studio (`FallingNotesCanvas`, `PianoKeyboard`, `WebPianoSynth`, `PlaybackEngine`, `SongLibraryDrawer`, and live camera `PaperCamHud` with 25-key bent-sheet SVG overlay and `ShadowNet` telemetry).
+- **`web/`** — React 19 + TypeScript + Vite 6 + Tailwind v4 Synthesia studio (`FallingNotesCanvas`, `PianoKeyboard`, `WebPianoSynth`, `PlaybackEngine`, `SongLibraryDrawer`, and live camera `PaperCamHud` with 25-key bent-sheet SVG overlay, `ShadowNet` telemetry, and live `Rec` / `Stop` controls).
 - **`backend/`** — Zero-dependency stdlib `asyncio` WebSocket (`:8765`) + HTTP MJPEG (`:8766/video`) Python vision server bridging `HACKA_2`, our independent **25-key bent-paper deformable mesh tracker**, and **BentContactShadowNet** (LiteRT fingertip contact-shadow detector trained on Apple M4 Metal GPU).
+- **`docs/`** — Forensic audit reports and ML training documentation:
+  - [`docs/AUDIT_SESSION_20261212_145311.md`](docs/AUDIT_SESSION_20261212_145311.md) — 6-auditor visual & code forensic audit of the live 691-frame hackathon recording (`session_20261212_145311`) and Before vs. After replay verification metrics.
+  - [`docs/TRAINING_ARCHITECTURE_AND_FEEDBACK.md`](docs/TRAINING_ARCHITECTURE_AND_FEEDBACK.md) — Full end-to-end architecture, current `BentContactShadowNet-v1.0-metal` baseline, and future Apple M4 Metal GPU training & fine-tuning roadmap.
+- **`recordings/session_20261212_145311/`** — Archived 691-frame (33.06s) live hackathon test recording (`raw_cam.mp4`, `overlay_cam.mp4`, `events.jsonl`) preserved for offline replay verification and future multi-lighting / front-facing training.
 
 ## Reference to `HACKA_2`
 

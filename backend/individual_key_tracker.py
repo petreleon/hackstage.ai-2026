@@ -337,33 +337,63 @@ def _compute_skin_mask_rect(
     hand_boxes_px: Optional[Sequence[Tuple[int, int, int, int]]],
     H_px_to_rect: np.ndarray,
 ) -> np.ndarray:
-    """Compute boolean skin/hand exclusion mask (True = occluded by skin or hand)."""
+    """Compute lighting-invariant skin/hand/sleeve exclusion mask (works under warm & cool-blue light).
+
+    Uses local bright-paper white balancing so mixed stage lighting (e.g. cool-blue LED wash +
+    warm overhead spotlight) normalizes white paper to neutral gray while preserving the true
+    chromaticity contrast of hands, fingers, knuckles, and sleeves.
+    """
     h, w = rect_gray.shape[:2]
-    b_ch = rect_bgr[:, :, 0].astype(np.int16)
-    g_ch = rect_bgr[:, :, 1].astype(np.int16)
-    r_ch = rect_bgr[:, :, 2].astype(np.int16)
-    rgb_sum = np.maximum(r_ch + g_ch + b_ch, 30)
 
-    # Estimate paper neutral white tint from bright pixels
-    sg_sub = rect_gray[::4, ::4]
-    bright_sub = sg_sub > int(np.percentile(sg_sub, 75))
-    if int(np.sum(bright_sub)) >= 20:
-        rb_sub = (r_ch[::4, ::4][bright_sub] - b_ch[::4, ::4][bright_sub]) * 100
-        paper_rb_pct = int(
-            np.clip(np.median(rb_sub / rgb_sum[::4, ::4][bright_sub]), -5, 9)
-        )
-    else:
-        paper_rb_pct = 0
-
-    rb_diff = r_ch - b_ch
-    warm_skin = (
-        (rb_diff * 100 > (paper_rb_pct + 10) * rgb_sum)
-        & (rb_diff >= 18)
-        & (r_ch > 72)
+    # 1. Estimate smooth local white-paper BGR field at 1/8 scale from bright (non-ink) pixels
+    sw, sh = max(8, w // 8), max(8, h // 8)
+    bgr_s = cv2.resize(rect_bgr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    gray_s = cv2.resize(rect_gray, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    # Emphasize high-luminance paper pixels so dark black keys & dark sleeves do not pull paper WB
+    p65 = float(np.percentile(gray_s, 65))
+    w_paper = np.clip((gray_s - max(55.0, p65 * 0.65)) / max(45.0, p65 * 0.45), 0.04, 1.0).astype(
+        np.float32
     )
-    ycrcb = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2YCrCb)
-    ycrcb_skin = (ycrcb[:, :, 1] > 142) & (ycrcb[:, :, 2] < 122) & (r_ch > 72)
-    raw_skin = (warm_skin | ycrcb_skin).astype(np.uint8) * 255
+    w_den = np.maximum(cv2.GaussianBlur(w_paper, (11, 11), 0), 1e-4)
+    p_bgr_s = np.empty_like(bgr_s)
+    for c in range(3):
+        p_bgr_s[:, :, c] = cv2.GaussianBlur(bgr_s[:, :, c] * w_paper, (11, 11), 0) / w_den
+
+    p_mean_s = np.mean(p_bgr_s, axis=2, keepdims=True)
+    gains_s = np.clip(p_mean_s / np.maximum(p_bgr_s, 28.0), 0.60, 1.65)
+    gains = cv2.resize(gains_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    wb_bgr = np.clip(rect_bgr.astype(np.float32) * gains, 0.0, 255.0).astype(np.uint8)
+
+    # 2. Paper-relative warm skin cues on locally white-balanced BGR + YCrCb
+    b_ch = wb_bgr[:, :, 0].astype(np.int16)
+    g_ch = wb_bgr[:, :, 1].astype(np.int16)
+    r_ch = wb_bgr[:, :, 2].astype(np.int16)
+    rgb_sum = np.maximum(r_ch + g_ch + b_ch, 30)
+    rb_diff = r_ch - b_ch
+
+    warm_wb = (rb_diff * 100 > 9 * rgb_sum) & (rb_diff >= 15) & (r_ch > 62)
+    ycrcb = cv2.cvtColor(wb_bgr, cv2.COLOR_BGR2YCrCb)
+    ycrcb_skin = (ycrcb[:, :, 1] > 138) & (ycrcb[:, :, 2] < 124) & (r_ch > 62)
+
+    # 3. Local paper-relative Lab chroma distance (catches blue-lit skin & colored sleeves while
+    #    ignoring dark printed black keys where L < 48 and smooth stage lighting gradients)
+    wb_lab = cv2.cvtColor(wb_bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
+    lab_s = cv2.resize(wb_lab, (sw, sh), interpolation=cv2.INTER_AREA)
+    a_bg_s = cv2.GaussianBlur(lab_s[:, :, 1] * w_paper, (11, 11), 0) / w_den
+    b_bg_s = cv2.GaussianBlur(lab_s[:, :, 2] * w_paper, (11, 11), 0) / w_den
+    a_bg = cv2.resize(a_bg_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    b_bg = cv2.resize(b_bg_s, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    da = wb_lab[:, :, 1] - a_bg
+    db = wb_lab[:, :, 2] - b_bg
+    cdist = np.hypot(da, db)
+    L_ch = wb_lab[:, :, 0]
+    lab_hand = (
+        ((da >= 7.0) & (cdist >= 10.5) & (L_ch >= 52.0))
+        | ((cdist >= 18.5) & (L_ch >= 48.0) & (L_ch <= 232.0))
+    )
+
+    raw_skin = (warm_wb | ycrcb_skin | lab_hand).astype(np.uint8) * 255
     clean_skin = cv2.morphologyEx(raw_skin, cv2.MORPH_OPEN, _SKIN_OPEN_K)
     skin_u8 = cv2.dilate(clean_skin, _SKIN_DILATE_K)
 
@@ -1548,10 +1578,10 @@ class IndividualKeyTracker:
                 float(t_pred[1]),
                 sl,
                 half_win_x=8,
-                search_y=16,
+                search_y=12,
                 clamp_x_side=clamp_side,
             )
-            if y_top_m is not None and abs(y_top_m - t_pred[1]) <= 15.0:
+            if y_top_m is not None and abs(y_top_m - t_pred[1]) <= 8.5:
                 dy_shift = y_top_m - t_pred[1]
                 top_pts[j, 1] = y_top_m
                 bot_pts[j, 1] += dy_shift
@@ -1666,6 +1696,45 @@ class IndividualKeyTracker:
                 else:
                     bot_pts[j, 0] += dx_b
                 st_conf[j] = max(st_conf[j], c_b)
+
+        # 5. Crease-preserving outlier-resistant Huber rail filter across all 16 stations!
+        # Suppresses isolated 1-station shadow/hand V-spikes without rounding arches or V-creases.
+        def _smooth_rail_spikes(rail_y: np.ndarray, is_anchor: np.ndarray, delta: float = 3.2) -> np.ndarray:
+            out = rail_y.copy()
+            # Two passes handle occasional adjacent corrupted stations cleanly
+            for _ in range(2):
+                prev = out.copy()
+                for j in range(1, n_st - 1):
+                    y_lin = 0.5 * (prev[j - 1] + prev[j + 1])
+                    y_ref = y_lin
+                    # Tangent-extrapolation check preserves sharp V-creases and arches!
+                    if 2 <= j <= n_st - 3:
+                        y_l_ext = 2.0 * prev[j - 1] - prev[j - 2]
+                        y_r_ext = 2.0 * prev[j + 1] - prev[j + 2]
+                        if abs(y_l_ext - y_r_ext) <= 6.5:
+                            y_ref = 0.5 * (y_l_ext + y_r_ext)
+                    err = prev[j] - y_ref
+                    lim = delta * (1.25 if is_anchor[j] else 0.85)
+                    if abs(err) > lim:
+                        # Huber shrinkage: pull outlier sharply toward tangent-consistent rail
+                        sign = 1.0 if err > 0.0 else -1.0
+                        shrunk = sign * (lim + 0.18 * (abs(err) - lim))
+                        out[j] = y_ref + shrunk
+                # Clamp outer endpoints (j=0 and j=15) against local linear extrapolation
+                y0_ext = 2.0 * out[1] - out[2]
+                if abs(out[0] - y0_ext) > delta * 1.15:
+                    err0 = out[0] - y0_ext
+                    out[0] = y0_ext + math.copysign(delta * 1.15 + 0.2 * (abs(err0) - delta * 1.15), err0)
+                y15_ext = 2.0 * out[n_st - 2] - out[n_st - 3]
+                if abs(out[n_st - 1] - y15_ext) > delta * 1.15:
+                    err15 = out[n_st - 1] - y15_ext
+                    out[n_st - 1] = y15_ext + math.copysign(
+                        delta * 1.15 + 0.2 * (abs(err15) - delta * 1.15), err15
+                    )
+            return out
+
+        top_pts[:, 1] = _smooth_rail_spikes(top_pts[:, 1], is_bk_anchor, delta=2.8)
+        bot_pts[:, 1] = _smooth_rail_spikes(bot_pts[:, 1], is_bk_anchor, delta=3.2)
 
         # Enforce strictly increasing x ordering along top and bottom rails (prevents inverted quads)
         min_gap = 0.42 * _RECT_WHITE_W
@@ -1949,9 +2018,70 @@ class IndividualKeyTracker:
         inv_w = 1.0 / max(float(fw), 1.0)
         inv_h = 1.0 / max(float(fh), 1.0)
 
+        # Separate true non-planar paper bending from rigid/planar H_prior drift (e.g. 2/4 dots)
+        # strictly over unoccluded, high-confidence keys!
+        prior_devs_map: Dict[int, float] = {
+            m: _quad_rms_error(final_quads_px[m], prior_quads_px[m]) for m in range(53, 78)
+        }
+        unocc_hi_midis = [
+            m for m in range(53, 78) if (not final_occ[m]) and final_confs[m] >= 0.72
+        ]
+        unocc_hi_bks = [m for m in unocc_hi_midis if meta_by_midi[m][1]]
+
+        plane_devs_map: Dict[int, float] = dict(prior_devs_map)
+        is_non_planar = False
+        if len(unocc_hi_midis) >= 5:
+            src_plane = np.vstack([_CANONICAL_QUADS_NORM[m] for m in unocc_hi_midis]).astype(np.float32)
+            dst_plane = np.vstack([final_quads_px[m] for m in unocc_hi_midis]).astype(np.float32)
+            H_plane, _ = cv2.findHomography(src_plane, dst_plane, 0)
+            if H_plane is not None and np.all(np.isfinite(H_plane)):
+                all_plane_px = cv2.perspectiveTransform(all_prior_norm, H_plane).reshape(25, 4, 2)
+                for i in range(25):
+                    m = 53 + i
+                    plane_devs_map[m] = _quad_rms_error(final_quads_px[m], all_plane_px[i])
+                if len(unocc_hi_midis) >= 8 and len(unocc_hi_bks) >= 6:
+                    # Evaluate planarity on the unoccluded high-confidence BLACK KEYS (solid ink rectangles
+                    # immune to bottom-rail cast shadows and outer E5/F5 extrapolation)
+                    bk_pl = np.array([plane_devs_map[m] for m in unocc_hi_bks], dtype=np.float64)
+                    bk_rms = float(math.sqrt(float(np.mean(np.square(bk_pl)))))
+                    bk_p90 = float(np.percentile(bk_pl, 90))
+                    bk_max = float(bk_pl.max())
+                    n_bk_hi = int(np.sum(bk_pl >= 2.6))
+                    # Genuine bend pushes multiple black keys off any single flat plane
+                    is_non_planar = bool(
+                        (bk_rms >= 2.65)
+                        or (bk_rms >= 2.00 and bk_p90 >= 2.85 and bk_max >= 3.55 and n_bk_hi >= 2)
+                    )
+
+        if len(unocc_hi_midis) >= 8 and len(unocc_hi_bks) >= 6:
+            pr_ok = np.array([prior_devs_map[m] for m in unocc_hi_midis], dtype=np.float64)
+            prior_rms = float(math.sqrt(float(np.mean(np.square(pr_ok)))))
+            prior_p90 = float(np.percentile(pr_ok, 90))
+            n_prior_hi = int(np.sum(pr_ok >= 5.5))
+            prior_triggers = bool(
+                (prior_rms >= max(3.2, self.bend_rms_thresh_px))
+                or (prior_p90 >= max(6.5, self.bend_max_thresh_px) and n_prior_hi >= 3)
+            )
+            is_bent = bool(prior_triggers and is_non_planar)
+        else:
+            is_bent = False
+
+        # Report per-key deviation & frame bend metrics strictly over unoccluded high-confidence keys
+        active_devs_map = prior_devs_map if is_bent else plane_devs_map
+        eval_midis = unocc_hi_midis if len(unocc_hi_midis) >= 4 else []
+        if eval_midis:
+            eval_arr = np.array([active_devs_map[m] for m in eval_midis], dtype=np.float64)
+            bend_rms_px = float(math.sqrt(float(np.mean(np.square(eval_arr)))))
+            # Trimmed p95 suppresses single-key outlier spikes while preserving true bend amplitude
+            bend_max_px = (
+                float(np.percentile(eval_arr, 95)) if is_bent else float(np.percentile(eval_arr, 90))
+            )
+        else:
+            bend_rms_px = 0.0
+            bend_max_px = 0.0
+
         keys_out: List[TrackedKeyPolygon] = []
         keys_by_midi: Dict[int, TrackedKeyPolygon] = {}
-        devs: List[float] = []
         keys_locked = 0
 
         for midi in range(53, 78):
@@ -1959,8 +2089,7 @@ class IndividualKeyTracker:
             q_px = final_quads_px[midi]
             conf = final_confs[midi]
             occ = final_occ[midi]
-            dev_px = _quad_rms_error(q_px, prior_quads_px[midi])
-            devs.append(dev_px)
+            dev_px = active_devs_map[midi]
             if conf >= 0.40:
                 keys_locked += 1
 
@@ -1982,11 +2111,6 @@ class IndividualKeyTracker:
             keys_out.append(kp)
             keys_by_midi[midi] = kp
 
-        bend_rms_px = float(math.sqrt(float(np.mean(np.square(devs))))) if devs else 0.0
-        bend_max_px = float(max(devs)) if devs else 0.0
-        is_bent = bool(
-            bend_max_px >= self.bend_max_thresh_px or bend_rms_px >= self.bend_rms_thresh_px
-        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         result = IndividualKeysResult(

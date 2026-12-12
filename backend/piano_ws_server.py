@@ -266,6 +266,93 @@ def _normalize_shadow_prob(prob: float, threshold: float) -> float:
     return 0.5 + 0.5 * ((p - th) / (1.0 - th))
 
 
+def _point_in_boxes(x: float, y: float, boxes: Sequence[Tuple[int, int, int, int]]) -> bool:
+    for x0, y0, x1, y1 in boxes:
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return True
+    return False
+
+
+def _estimate_paper_bgr(
+    frame_bgr: np.ndarray,
+    keys_res: Any = None,
+    H_norm_to_px: Optional[np.ndarray] = None,
+    hand_boxes: Sequence[Tuple[int, int, int, int]] = (),
+) -> Optional[np.ndarray]:
+    """Estimate clean unoccluded white-paper median BGR for color-cast detection & WB."""
+    h, w = frame_bgr.shape[:2]
+    samples: List[np.ndarray] = []
+
+    # Primary: sample unoccluded white-key lower aprons from IndividualKeyTracker
+    if keys_res is not None:
+        keys = getattr(keys_res, "keys", None) or []
+        for k in keys:
+            if getattr(k, "is_black", True) or getattr(k, "occluded", True):
+                continue
+            if float(getattr(k, "confidence", 0.0)) < 0.65:
+                continue
+            q = getattr(k, "quad_px", None)
+            if q is None or len(q) != 4:
+                continue
+            tl, tr, br, bl = q[0], q[1], q[2], q[3]
+            for vf in (0.72, 0.82, 0.90):
+                left_pt = tl + vf * (bl - tl)
+                right_pt = tr + vf * (br - tr)
+                for uf in (0.30, 0.50, 0.70):
+                    px = float(left_pt[0] + uf * (right_pt[0] - left_pt[0]))
+                    py = float(left_pt[1] + uf * (right_pt[1] - left_pt[1]))
+                    ix, iy = int(round(px)), int(round(py))
+                    if 0 <= ix < w and 0 <= iy < h and not _point_in_boxes(ix, iy, hand_boxes):
+                        samples.append(frame_bgr[iy, ix])
+
+    # Fallback: sample bright white-key apron interior via locked sheet homography ONLY
+    # (never sample arbitrary uncalibrated background pixels when sheet is unlocked!)
+    if len(samples) < 24 and H_norm_to_px is not None:
+        us = np.linspace(0.08, 0.92, 16, dtype=np.float32)
+        vs = np.linspace(0.65, 0.92, 6, dtype=np.float32)
+        uu, vv = np.meshgrid(us, vs)
+        pts_norm = np.stack([uu.ravel(), vv.ravel()], axis=1).reshape(-1, 1, 2)
+        try:
+            pts_px = cv2.perspectiveTransform(
+                pts_norm, np.asarray(H_norm_to_px, dtype=np.float64)
+            ).reshape(-1, 2)
+            for px, py in pts_px:
+                ix, iy = int(round(float(px))), int(round(float(py)))
+                if 0 <= ix < w and 0 <= iy < h and not _point_in_boxes(ix, iy, hand_boxes):
+                    samples.append(frame_bgr[iy, ix])
+        except Exception:
+            pass
+
+    if len(samples) < 16:
+        return None
+    arr = np.asarray(samples, dtype=np.float32)
+
+    luma = 0.114 * arr[:, 0] + 0.587 * arr[:, 1] + 0.299 * arr[:, 2]
+    p75 = float(np.percentile(luma, 75.0))
+    bright = arr[(luma >= max(65.0, p75)) & (luma < 248.0)]
+    if len(bright) < 8:
+        bright = arr[luma >= 55.0]
+    if len(bright) < 8:
+        return None
+    return np.median(bright, axis=0).astype(np.float32)
+
+
+def _apply_paper_white_balance(frame_bgr: np.ndarray, paper_bgr: np.ndarray) -> np.ndarray:
+    """Fast LUT paper-anchored white balance when a strong color cast is present."""
+    pb = np.maximum(np.asarray(paper_bgr, dtype=np.float32), 1.0)
+    c_max = float(np.max(pb))
+    c_min = float(np.min(pb))
+    if c_max / c_min <= 1.15:
+        return frame_bgr
+    mean_gray = float(np.mean(pb))
+    gains = np.clip(mean_gray / pb, 0.65, 1.55)
+    idx = np.arange(256, dtype=np.float32)
+    lut = np.empty((256, 1, 3), dtype=np.uint8)
+    for c in range(3):
+        lut[:, 0, c] = np.clip(idx * float(gains[c]), 0.0, 255.0).astype(np.uint8)
+    return cv2.LUT(frame_bgr, lut)
+
+
 def _render_recording_overlay(
     frame_bgr: np.ndarray,
     key_tracker: Any,
@@ -585,11 +672,19 @@ class PianoVisionPipeline:
         self._page_tracker: Any = None
         self._key_tracker: Any = None
         self._apply_bend_fn: Any = None
+        self._fast_quality_fn: Any = None
+        self._analyze_quality_fn: Any = None
         self._shadow_detector: Any = None
         self._shadow_model_loaded: bool = False
         self._shadow_model_name: Optional[str] = None
         self._shadow_latency_ms: float = 0.0
         self._recorder = _SessionRecorder(repo_root=REPO_ROOT)
+
+        # Cross-frame state for paper-anchored WB & 2/4 key-lock continuity
+        self._paper_bgr_ema: Optional[np.ndarray] = None
+        self._last_keys_res: Any = None
+        self._last_hand_boxes: List[Tuple[int, int, int, int]] = []
+        self._last_keys_locked: int = 0
 
         # Note-on/note-off & contact hysteresis tracking across frames (keyed by integer fingerId)
         self._finger_active_midi: Dict[int, int] = {}
@@ -604,6 +699,7 @@ class PianoVisionPipeline:
             "ok": True,
             "fps": 0,
             "state": "SEARCHING",
+            "rawPageStatus": "SEARCHING",
             "keysLocked": 0,
             "totalKeys": 25,
             "bendRmsPx": 0.0,
@@ -737,6 +833,8 @@ class PianoVisionPipeline:
 
             self._engine = engine
             self._page_tracker = engine.page_tracker
+            self._fast_quality_fn = getattr(pd, "_fast_frame_quality", None)
+            self._analyze_quality_fn = getattr(pd, "analyze_frame_quality", None)
 
     def _release_capture(self) -> None:
         if self._grabber is not None:
@@ -805,6 +903,10 @@ class PianoVisionPipeline:
         print(f"[piano_ws_server] Opened looping video: {target_video} ({self._video_fps:.1f} FPS)")
 
     def _reset_trackers(self) -> None:
+        self._paper_bgr_ema = None
+        self._last_keys_res = None
+        self._last_hand_boxes = []
+        self._last_keys_locked = 0
         if self._key_tracker is not None:
             self._key_tracker.reset()
         if self._engine is not None:
@@ -1039,35 +1141,119 @@ class PianoVisionPipeline:
 
                 h_img, w_img = work_frame.shape[:2]
 
-                # 2. Run HACKA_2 PageTracker + Hand/LiteRT Engine
+                # 2. Run HACKA_2 PageTracker on unmodified work_frame, then paper-anchored WB
+                # for HandPianoTracker / SheetFingerNet & BentContactShadowDetector!
                 skeletons: List[Any] = []
                 fingers: List[Any] = []
                 calibrated = False
+                hand_boxes: List[Tuple[int, int, int, int]] = []
+                proc_frame = work_frame
 
                 if self._engine is not None:
-                    fres = self._engine.process_frame(work_frame, now=now_t)
-                    page = fres.page
-                    skeletons = list(fres.skeletons)
-                    fingers = list(fres.fingers)
-                    if fres.calibration is not None:
+                    if (
+                        self._fast_quality_fn is not None
+                        and self._engine.hand_tracker.hand_backend in ("sheet", "sheet_v8", "hybrid")
+                    ):
+                        quality = self._fast_quality_fn(work_frame)
+                    elif self._analyze_quality_fn is not None:
+                        quality = self._analyze_quality_fn(work_frame)
+                    else:
+                        quality = None
+
+                    page = self._engine.page_tracker.update(work_frame, quality=quality, stateless=False)
+                    raw_page_status = str(getattr(page, "status", "SEARCHING"))
+                    has_h = bool(page.has_homography) and (page.H_cam_to_norm is not None)
+                    H_norm_to_px = getattr(page, "H_norm_to_cam", None)
+
+                    # Paper-anchored White Balance using locked white keys or sheet homography
+                    # (keeps work_frame natural/original for PageTracker, MJPEG display, and raw_cam.mp4!)
+                    paper_bgr_cur = _estimate_paper_bgr(
+                        work_frame,
+                        keys_res=self._last_keys_res,
+                        H_norm_to_px=H_norm_to_px,
+                        hand_boxes=self._last_hand_boxes,
+                    )
+                    if paper_bgr_cur is not None:
+                        if self._paper_bgr_ema is None:
+                            self._paper_bgr_ema = paper_bgr_cur.copy()
+                        else:
+                            self._paper_bgr_ema = (
+                                0.22 * paper_bgr_cur + 0.78 * self._paper_bgr_ema
+                            ).astype(np.float32)
+                    if self._paper_bgr_ema is not None:
+                        proc_frame = _apply_paper_white_balance(work_frame, self._paper_bgr_ema)
+                    hand_quality = (
+                        self._fast_quality_fn(proc_frame)
+                        if (proc_frame is not work_frame and self._fast_quality_fn is not None)
+                        else quality
+                    )
+
+                    allow_2of4_bypass = (
+                        raw_page_status in ("2/4", "HOLD")
+                        and has_h
+                        and (bool(getattr(page, "key_lock_active", False)) or self._last_keys_locked >= 16)
+                    )
+                    should_run_hands = has_h and (
+                        raw_page_status in ("4/4", "3/4", "LOCKED") or allow_2of4_bypass
+                    )
+
+                    if should_run_hands:
+                        eff_page_status = "3/4" if raw_page_status in ("2/4", "HOLD") else raw_page_status
+                        skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
+                            proc_frame,
+                            page.corners_px,
+                            page.H_cam_to_norm,
+                            quality=hand_quality,
+                            now=now_t,
+                            stateless=False,
+                            page_status=eff_page_status,
+                        )
+                        if self._engine.calibration_session.is_active:
+                            cal_status = self._engine.calibration_session.step(
+                                fingers, page.H_cam_to_norm, now=now_t
+                            )
+                        else:
+                            cal_status = self._engine.calibration_session.status()
+                        hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
+                        keys_res = self._key_tracker.update(work_frame, H_norm_to_px, hand_boxes)
+                    else:
+                        keys_res = self._key_tracker.update(work_frame, H_norm_to_px, [])
+                        # Second-chance 2/4 or HOLD recovery if IndividualKeyTracker just locked >= 16 keys
+                        if raw_page_status in ("2/4", "HOLD") and has_h and keys_res.keys_locked >= 16:
+                            skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
+                                proc_frame,
+                                page.corners_px,
+                                page.H_cam_to_norm,
+                                quality=hand_quality,
+                                now=now_t,
+                                stateless=False,
+                                page_status="3/4",
+                            )
+                            hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
+                        else:
+                            self._engine.hand_tracker.reset_hands()
+                        cal_status = self._engine.calibration_session.status()
+
+                    if cal_status is not None:
                         calibrated = bool(
-                            getattr(fres.calibration, "state", "") == "DONE"
+                            getattr(cal_status, "state", "") == "DONE"
                             or getattr(self._engine.litert_detector, "is_calibrated", False)
                         )
                     else:
                         calibrated = bool(page.has_homography)
                 else:
                     page = self._page_tracker.update(work_frame)
+                    raw_page_status = str(getattr(page, "status", "SEARCHING"))
                     calibrated = bool(page.has_homography)
+                    H_norm_to_px = getattr(page, "H_norm_to_cam", None)
+                    keys_res = self._key_tracker.update(work_frame, H_norm_to_px, [])
 
-                hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
-
-                # 3. Run IndividualKeyTracker on exact warped frame
-                H_norm_to_px = getattr(page, "H_norm_to_cam", None)
-                keys_res = self._key_tracker.update(work_frame, H_norm_to_px, hand_boxes)
+                self._last_keys_res = keys_res
+                self._last_hand_boxes = hand_boxes
+                self._last_keys_locked = int(keys_res.keys_locked)
 
                 # 4. Map fingertips via IndividualKeyTracker (exact bent-key polygons!) + BentContactShadowDetector
-                suppress_new = (page.status == "HOLD") and (keys_res.keys_locked == 0)
+                suppress_new = (raw_page_status == "HOLD") and (keys_res.keys_locked < 16)
                 active_fingers_payload: List[Dict[str, Any]] = []
                 recording_fingers: List[Dict[str, Any]] = []
                 seen_finger_ids: Set[int] = set()
@@ -1102,7 +1288,7 @@ class PianoVisionPipeline:
                     if self._shadow_detector is not None:
                         try:
                             shadow_pred = self._shadow_detector.predict(
-                                work_frame,
+                                proc_frame,
                                 (tx, ty),
                                 dip_px=dip_px,
                                 key_quad_px=key_quad_px,
@@ -1134,8 +1320,9 @@ class PianoVisionPipeline:
                             shadow_pred.prob >= rel_th if was_pressed else shadow_pred.prob >= th
                         )
                     else:
-                        # hybrid mode: blend BentContactShadowDetector with HACKA_2 signal,
-                        # weighting BentContactShadowNet stronger when paper is bent (curved shading!)
+                        # Non-veto complementary hybrid fusion:
+                        # Confident HACKA_2 presses are NEVER unilaterally vetoed by ShadowNet;
+                        # ShadowNet complements & rescues bent-paper presses cleanly.
                         th = float(getattr(self._shadow_detector, "threshold", 0.38))
                         s_norm = _normalize_shadow_prob(shadow_pred.prob, th)
                         raw_h2_conf = getattr(f, "press_confidence", None)
@@ -1145,17 +1332,20 @@ class PianoVisionPipeline:
                             h2_conf = _clamp01(float(raw_h2_conf))
                             if h2_pressed:
                                 h2_conf = max(h2_conf, 0.58)
-                        w_shadow = 0.68 if sheet_is_bent else 0.42
+                        w_shadow = 0.55 if sheet_is_bent else 0.38
                         fused = w_shadow * s_norm + (1.0 - w_shadow) * h2_conf
+                        strong_shadow_press = shadow_pred.prob >= max(0.62, th * 1.6)
                         if was_pressed:
-                            is_pressed = (fused >= 0.40) or (
-                                h2_pressed and shadow_pred.prob >= th * 0.65
+                            is_pressed = (
+                                (h2_pressed and h2_conf >= 0.45)
+                                or (fused >= 0.42)
+                                or (shadow_pred.prob >= max(0.48, th * 1.25))
                             )
                         else:
                             is_pressed = (
-                                (fused >= 0.54)
-                                or (h2_pressed and shadow_pred.prob >= th * 0.55)
-                                or (sheet_is_bent and shadow_pred.prob >= max(th + 0.18, 0.56))
+                                (h2_pressed and h2_conf >= 0.52)
+                                or (fused >= 0.56)
+                                or strong_shadow_press
                             )
 
                     self._finger_prev_pressed[fid] = is_pressed
@@ -1267,6 +1457,7 @@ class PianoVisionPipeline:
                         overlay_for_rec,
                         {
                             "page_status": ui_state,
+                            "rawPageStatus": raw_page_status,
                             "keys_locked": keys_locked,
                             "bend_max_px": bend_max,
                             "is_bent": is_bent,
@@ -1297,6 +1488,7 @@ class PianoVisionPipeline:
                     "ok": True,
                     "fps": self._current_fps,
                     "state": ui_state,
+                    "rawPageStatus": raw_page_status,
                     "dotsVisible": dots_visible,
                     "keysLocked": keys_locked,
                     "totalKeys": total_keys,
@@ -1339,6 +1531,7 @@ class PianoVisionPipeline:
                     status_msg = {
                         "type": "status",
                         "state": ui_state,
+                        "rawPageStatus": raw_page_status,
                         "fps": self._current_fps,
                         "dotsVisible": dots_visible,
                         "keysLocked": keys_locked,
@@ -1375,6 +1568,7 @@ class PianoVisionPipeline:
             "error": self._capture_error,
             "fps": 0,
             "state": "SEARCHING",
+            "rawPageStatus": "SEARCHING",
             "keysLocked": 0,
             "totalKeys": 25,
             "bendRmsPx": 0.0,
@@ -1397,6 +1591,7 @@ class PianoVisionPipeline:
             {
                 "type": "status",
                 "state": "SEARCHING",
+                "rawPageStatus": "SEARCHING",
                 "fps": 0,
                 "dotsVisible": 0,
                 "keysLocked": 0,

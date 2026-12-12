@@ -215,7 +215,13 @@ def _resolve_basis_and_scale(
             vec = p_tip - p_dip
             d_tip_dip = float(np.linalg.norm(vec))
             if d_tip_dip > 2.5:
-                d_up = vec / d_tip_dip
+                cand_up = vec / d_tip_dip
+                # Guard against inverted DIP->TIP vectors (e.g., knuckles mistaken for tips
+                # on low-oblique front cameras) pointing away from the black-key rail.
+                if key_axis is not None and float(np.dot(cand_up, key_axis)) < -0.25:
+                    d_up = key_axis
+                else:
+                    d_up = cand_up
 
     if d_up is None:
         d_up = key_axis if key_axis is not None else np.array([0.0, -1.0], dtype=np.float64)
@@ -261,20 +267,6 @@ def _build_inverse_affine(
     return m
 
 
-def _detect_warm_skin_mask(b: np.ndarray, g: np.ndarray, r: np.ndarray) -> np.ndarray:
-    """Fast paper-adaptive skin mask on float32 BGR channels in [0..255]."""
-    rgb_sum = np.maximum(r + g + b, 30.0)
-    rb = r - b
-    rg = r - g
-    # Warm chromaticity + skin luminance gate (excludes neutral white/gray/black paper)
-    return (
-        (rb > 0.11 * rgb_sum)
-        & (rb >= 14.0)
-        & (rg >= 4.0)
-        & (r > 52.0)
-    )
-
-
 def _fast_quantile(vals: np.ndarray, q: float) -> float:
     """Fast O(N) quantile via np.partition (3-4x faster than np.percentile on small 1D arrays)."""
     n = vals.size
@@ -284,25 +276,127 @@ def _fast_quantile(vals: np.ndarray, q: float) -> float:
     return float(np.partition(vals, k)[k])
 
 
+def _estimate_paper_wb_gains(small_bgr_f32: np.ndarray) -> Tuple[np.ndarray, Tuple[float, float]]:
+    """Estimate paper-anchored BGR white-balance gains & white-balanced paper Lab (a, b).
+
+    Selects the brightest non-dark, low-saturation outer paper pixels inside the 16x16 ROI
+    so cool-blue stage lighting (`B > R`) or warm tungsten casts normalize cleanly back to
+    neutral white before `I_quad` fitting, skin masking, and `r_norm/g_norm/b_norm`.
+    """
+    b_s = small_bgr_f32[:, :, 0].ravel()
+    g_s = small_bgr_f32[:, :, 1].ravel()
+    r_s = small_bgr_f32[:, :, 2].ravel()
+    y_s = 0.114 * b_s + 0.587 * g_s + 0.299 * r_s
+
+    outer = _OUTER_PAPER_MASK_16
+    y_out = y_s[outer]
+    p85 = _fast_quantile(y_out, 0.85) if y_out.size > 0 else 0.0
+    if p85 < 24.0:
+        return np.ones(3, dtype=np.float32), (128.0, 128.0)
+
+    bright_mask = outer & (y_s >= max(18.0, 0.55 * p85))
+    n_bright = int(np.count_nonzero(bright_mask))
+    if n_bright < 10:
+        bright_mask = outer & (y_s >= max(14.0, 0.40 * p85))
+        n_bright = int(np.count_nonzero(bright_mask))
+    if n_bright < 8:
+        return np.ones(3, dtype=np.float32), (128.0, 128.0)
+
+    # Prefer low-saturation bright outer pixels (clean paper rather than skin/colored sleeves)
+    bb = b_s[bright_mask]
+    gb = g_s[bright_mask]
+    rb = r_s[bright_mask]
+    c_max = np.maximum(np.maximum(bb, gb), rb)
+    c_min = np.minimum(np.minimum(bb, gb), rb)
+    sat = (c_max - c_min) / np.maximum(c_max, 20.0)
+    sat_cut = min(0.40, _fast_quantile(sat, 0.65) + 0.06)
+    low_sat = sat <= sat_cut
+    if int(np.count_nonzero(low_sat)) >= 10:
+        bb, gb, rb = bb[low_sat], gb[low_sat], rb[low_sat]
+
+    med_b = _fast_quantile(bb, 0.50)
+    med_g = _fast_quantile(gb, 0.50)
+    med_r = _fast_quantile(rb, 0.50)
+    if min(med_b, med_g, med_r) < 15.0:
+        return np.ones(3, dtype=np.float32), (128.0, 128.0)
+
+    mean_c = (med_b + med_g + med_r) / 3.0
+    gains = np.clip(
+        np.array([mean_c / med_b, mean_c / med_g, mean_c / med_r], dtype=np.float32),
+        0.65,
+        1.55,
+    )
+
+    # Compute white-balanced paper reference (a_paper, b_paper) in OpenCV 8-bit Lab
+    wb_med = np.clip(
+        np.array([[[med_b * gains[0], med_g * gains[1], med_r * gains[2]]]], dtype=np.float32),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    paper_lab = cv2.cvtColor(wb_med, cv2.COLOR_BGR2LAB)[0, 0]
+    return gains, (float(paper_lab[1]), float(paper_lab[2]))
+
+
+def _detect_warm_skin_mask(
+    b: np.ndarray,
+    g: np.ndarray,
+    r: np.ndarray,
+    *,
+    paper_ab: Optional[Tuple[float, float]] = None,
+) -> np.ndarray:
+    """Blue-light-safe paper-relative skin mask on white-balanced float32 BGR channels in [0..255].
+
+    Combines warm-skin chromaticity on the paper-white-balanced ROI with OpenCV Lab
+    chroma distance from the local paper reference `(a_paper, b_paper)` so hands remain
+    cleanly masked even under heavy cool-blue (`B > R`) stage illumination.
+    """
+    rgb_sum = np.maximum(r + g + b, 30.0)
+    rb = r - b
+    rg = r - g
+    # 1. Warm chromaticity cue on white-balanced ROI (excludes neutral white/gray/black paper)
+    warm_skin = (
+        (rb > 0.11 * rgb_sum)
+        & (rb >= 14.0)
+        & (rg >= 4.0)
+        & (r > 52.0)
+    )
+
+    # 2. Lab chroma distance from local white-balanced paper color
+    pa, pb = paper_ab if paper_ab is not None else (128.0, 128.0)
+    bgr_u8 = np.clip(np.stack([b, g, r], axis=-1), 0.0, 255.0).astype(np.uint8)
+    lab = cv2.cvtColor(bgr_u8, cv2.COLOR_BGR2LAB)
+    l_ch = lab[:, :, 0]
+    da = lab[:, :, 1].astype(np.float32) - float(pa)
+    db = lab[:, :, 2].astype(np.float32) - float(pb)
+    chroma_dist = np.sqrt(da * da + db * db)
+    # Luminance gate (>= 48) prevents dark printed black keys from triggering on sensor chroma noise
+    lab_skin = (l_ch >= 48) & (
+        ((chroma_dist >= 12.5) & (da >= 3.5))
+        | ((chroma_dist >= 16.5) & (db >= 2.0) & (da >= -1.0))
+    )
+    return warm_skin | lab_skin
+
+
 def _fit_curved_paper_surface(
-    patch_bgr_f32: np.ndarray,
+    small_bgr_wb_f32: np.ndarray,
     gray_64: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    paper_ab: Tuple[float, float] = (128.0, 128.0),
+) -> Tuple[np.ndarray, np.ndarray, float, float, np.ndarray]:
     """Fit 2nd-order local curved paper illumination surface `I_quad(x, y)` via robust LSQ.
 
-    Uses a 16x16 downsampled grid over non-skin, non-black-ink outer paper pixels so
+    Uses a 16x16 white-balanced grid over non-skin, non-black-ink outer paper pixels so
     curved paper gradients (arches, bows, V-creases) are factored out in < 0.06 ms.
 
     Returns:
-        (i_quad_canon_64, i_quad_zoom_64, dark_ink_frac, paper_ref_p85)
+        (i_quad_canon_64, i_quad_zoom_64, dark_ink_frac, paper_ref_p85, skin_mask_16)
     """
-    small_bgr = cv2.resize(patch_bgr_f32, (_FIT_SIZE, _FIT_SIZE), interpolation=cv2.INTER_AREA)
-    b_s = small_bgr[:, :, 0]
-    g_s = small_bgr[:, :, 1]
-    r_s = small_bgr[:, :, 2]
+    b_s = small_bgr_wb_f32[:, :, 0]
+    g_s = small_bgr_wb_f32[:, :, 1]
+    r_s = small_bgr_wb_f32[:, :, 2]
     y_s = (0.114 * b_s + 0.587 * g_s + 0.299 * r_s).ravel().astype(np.float64)
 
-    skin_s = _detect_warm_skin_mask(b_s, g_s, r_s).ravel()
+    skin_16 = _detect_warm_skin_mask(b_s, g_s, r_s, paper_ab=paper_ab)
+    skin_s = skin_16.ravel()
     cand = _OUTER_PAPER_MASK_16 & (~skin_s)
     if int(np.count_nonzero(cand)) < 18:
         cand = _OUTER_PAPER_MASK_16
@@ -326,7 +420,7 @@ def _fit_curved_paper_surface(
         fallback_val = max(_fast_quantile(cand_vals, 0.90) if cand_vals.size > 0 else p85, MIN_I_QUAD)
         i_canon = np.full((CROP_SIZE, CROP_SIZE), fallback_val, dtype=np.float32)
         i_zoom = np.full((CROP_SIZE, CROP_SIZE), fallback_val, dtype=np.float32)
-        return i_canon, i_zoom, dark_ink_frac, p85
+        return i_canon, i_zoom, dark_ink_frac, p85, skin_16
 
     A = _BASIS_16_F64[paper_mask]
     yv = y_s[paper_mask]
@@ -367,7 +461,7 @@ def _fit_curved_paper_surface(
         floor_v,
         ceil_v,
     ).astype(np.float32)
-    return i_canon, i_zoom, dark_ink_frac, p85
+    return i_canon, i_zoom, dark_ink_frac, p85, skin_16
 
 
 def _compute_penumbra_sharpness(opacity_map: np.ndarray) -> np.ndarray:
@@ -467,8 +561,15 @@ def extract_bent_contact_shadow_crop(
         frame_bgr, m_zoom, (CROP_SIZE, CROP_SIZE), flags=flags, borderMode=cv2.BORDER_REPLICATE
     )
 
-    patch_canon = patch_canon_u8.astype(np.float32)
-    patch_zoom = patch_zoom_u8.astype(np.float32)
+    patch_canon_raw = patch_canon_u8.astype(np.float32)
+    patch_zoom_raw = patch_zoom_u8.astype(np.float32)
+
+    # Paper-anchored local white balance (neutralizes blue stage LEDs / arbitrary color casts)
+    small_bgr_raw = cv2.resize(patch_canon_raw, (_FIT_SIZE, _FIT_SIZE), interpolation=cv2.INTER_AREA)
+    wb_gains, paper_ab = _estimate_paper_wb_gains(small_bgr_raw)
+    small_bgr_wb = np.clip(small_bgr_raw * wb_gains[None, None, :], 0.0, 255.0)
+    patch_canon = np.clip(patch_canon_raw * wb_gains[None, None, :], 0.0, 255.0)
+    patch_zoom = np.clip(patch_zoom_raw * wb_gains[None, None, :], 0.0, 255.0)
 
     b_c = patch_canon[:, :, 0]
     g_c = patch_canon[:, :, 1]
@@ -481,8 +582,10 @@ def extract_bent_contact_shadow_crop(
         + 0.299 * patch_zoom[:, :, 2]
     )
 
-    # Fit local curved 2nd-order paper illumination model I_quad(x, y)
-    i_quad_c, i_quad_z, dark_ink_frac, paper_p85 = _fit_curved_paper_surface(patch_canon, gray_c)
+    # Fit local curved 2nd-order paper illumination model I_quad(x, y) on white-balanced ROI
+    i_quad_c, i_quad_z, dark_ink_frac, paper_p85, skin_16 = _fit_curved_paper_surface(
+        small_bgr_wb, gray_c, paper_ab=paper_ab
+    )
     inv_iq_c = 1.0 / np.maximum(i_quad_c, MIN_I_QUAD)
     inv_iq_z = 1.0 / np.maximum(i_quad_z, MIN_I_QUAD)
 
@@ -547,12 +650,12 @@ def extract_bent_contact_shadow_crop(
         dtype=np.float32,
     )
 
-    # Soft 16x16 contact-shadow pseudo-mask aligned with canonical crop (excluding warm skin)
-    skin_c = _detect_warm_skin_mask(b_c, g_c, r_c).astype(np.float32)
-    non_skin_soft = 1.0 - 0.85 * skin_c
-    raw_mask_64 = shadow_opacity * non_skin_soft * _PSEUDO_WEIGHT_64
-    mask_16 = cv2.resize(raw_mask_64, (MASK_SIZE, MASK_SIZE), interpolation=cv2.INTER_AREA)
-    mask_16 = np.clip((mask_16 - 0.06) / 0.44, 0.0, 1.0).astype(np.float32)
+    # Soft 16x16 contact-shadow pseudo-mask aligned with canonical crop (reuses 16x16 blue-light-safe skin mask)
+    raw_mask_16 = cv2.resize(
+        shadow_opacity * _PSEUDO_WEIGHT_64, (MASK_SIZE, MASK_SIZE), interpolation=cv2.INTER_AREA
+    )
+    non_skin_soft_16 = 1.0 - 0.85 * skin_16.astype(np.float32)
+    mask_16 = np.clip((raw_mask_16 * non_skin_soft_16 - 0.06) / 0.44, 0.0, 1.0).astype(np.float32)
     pseudo_shadow_mask = mask_16[:, :, np.newaxis]
 
     return crop, phys, pseudo_shadow_mask
