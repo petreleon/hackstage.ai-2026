@@ -6,6 +6,7 @@ import type {
   PaperStatus,
 } from '../types/piano';
 import {
+  applyHomography,
   buildRectificationMatrix,
   invert3x3,
   mul3x3,
@@ -14,8 +15,13 @@ import {
 } from './homography';
 import {
   BentContactShadowBrowser,
+  FingerStabilizerBrowser,
   SheetFingerNetV72Browser,
+  applyNeuralStationaryLock,
+  deterministicStabilizerPredict,
   ensureLiteRtLoaded,
+  type FingerAnchorState,
+  type StabilizerObservation,
 } from './litertModels';
 import {
   BLACK_TO_WHITE_H_RATIO,
@@ -67,6 +73,11 @@ interface SlotContactState {
   speedKwPerSec: number;
   onsetFrames: number;
   releaseFrames: number;
+  history: StabilizerObservation[];
+  anchor: FingerAnchorState;
+  pressAnchorUv: { u: number; v: number } | null;
+  pendingSlideMidi: number | null;
+  pendingSlideFrames: number;
 }
 
 const RECT_W = 256;
@@ -79,6 +90,9 @@ const MAX_WORK_WIDTH = 720;
 const TARGET_FRAME_INTERVAL_MS = 32; // ~30 Hz inference loop
 const SLOT_RELEASE_GRACE_MS = 120;
 const HYSTERESIS_BAND = 0.14;
+const STAB_HISTORY_LEN = 8;
+const SHADOW_ANCHOR_MAX_DIST_KW = 0.24;
+const KEY_SLIDE_ANCHOR_MIN_DU_KW = 0.28;
 
 const WHITE_W_U = (PIANO_U1 - PIANO_U0) / NUM_WHITE_KEYS;
 const WHITE_W_V = 16.8 / 178.0;
@@ -154,6 +168,7 @@ export class BrowserPianoEngine {
   private keyTracker = new ClientIndividualKeyTracker();
   private fingerNet: SheetFingerNetV72Browser | null = null;
   private shadowNet: BentContactShadowBrowser | null = null;
+  private stabilizerNet: FingerStabilizerBrowser | null = null;
   private modelsLoadingPromise: Promise<void> | null = null;
 
   private workCanvas: HTMLCanvasElement | null = null;
@@ -306,17 +321,20 @@ export class BrowserPianoEngine {
     if (!this.modelsLoadingPromise) {
       this.modelsLoadingPromise = (async () => {
         await ensureLiteRtLoaded();
-        const [fNet, sNet] = await Promise.all([
+        const [fNet, sNet, stabNet] = await Promise.all([
           SheetFingerNetV72Browser.load(),
           BentContactShadowBrowser.load(),
+          FingerStabilizerBrowser.loadOptional(),
         ]);
         if (this.disposed) {
           fNet.dispose();
           sNet.dispose();
+          stabNet?.dispose();
           return;
         }
         this.fingerNet = fNet;
         this.shadowNet = sNet;
+        this.stabilizerNet = stabNet;
       })().catch((err) => {
         this.modelsLoadingPromise = null;
         throw err;
@@ -612,6 +630,8 @@ export class BrowserPianoEngine {
     this.fingerNet = null;
     this.shadowNet?.dispose();
     this.shadowNet = null;
+    this.stabilizerNet?.dispose();
+    this.stabilizerNet = null;
     this.modelsLoadingPromise = null;
   }
 
@@ -759,15 +779,61 @@ export class BrowserPianoEngine {
         if (!this.running || this.disposed || token !== this.runToken) return;
 
         for (const det of detections) {
-          if (!det.tipPx || !Number.isFinite(det.tipPx.x) || !Number.isFinite(det.tipPx.y)) {
+          const tipUvValid = Number.isFinite(det.tipUv.u) && Number.isFinite(det.tipUv.v);
+          if (
+            !tipUvValid ||
+            !det.tipPx ||
+            !Number.isFinite(det.tipPx.x) ||
+            !Number.isFinite(det.tipPx.y)
+          ) {
             continue;
           }
           seenSlots.add(det.slotId);
-          const hit = this.keyTracker.mapPointPx(det.tipPx.x, det.tipPx.y, keysRes);
 
+          const rawDipU = Number.isFinite(det.dipUv?.u) ? det.dipUv.u : det.tipUv.u;
+          const rawDipV = Number.isFinite(det.dipUv?.v) ? det.dipUv.v : det.tipUv.v;
+          const existingSlot = this.slotStates.get(det.slotId);
+
+          // Use stabilized anchor for shadow-crop extraction while held still so the 64x64 crop does not wobble
+          let queryTipPx = det.tipPx;
+          let queryDipPx = det.dipPx;
+          if (
+            existingSlot &&
+            existingSlot.anchor.initialized &&
+            existingSlot.anchor.stationaryProb >= 0.65
+          ) {
+            const anchorDistKw = Math.hypot(
+              (det.tipUv.u - existingSlot.anchor.stabU) / WHITE_W_U,
+              (det.tipUv.v - existingSlot.anchor.stabV) / WHITE_W_V
+            );
+            if (anchorDistKw < SHADOW_ANCHOR_MAX_DIST_KW) {
+              const projTip = applyHomography(
+                activeHNormToCam,
+                existingSlot.anchor.stabU,
+                existingSlot.anchor.stabV
+              );
+              const projDip = applyHomography(
+                activeHNormToCam,
+                existingSlot.anchor.stabDipU,
+                existingSlot.anchor.stabDipV
+              );
+              if (
+                Number.isFinite(projTip.x) &&
+                Number.isFinite(projTip.y) &&
+                Number.isFinite(projDip.x) &&
+                Number.isFinite(projDip.y) &&
+                (projTip.x !== 0 || projTip.y !== 0)
+              ) {
+                queryTipPx = projTip;
+                queryDipPx = projDip;
+              }
+            }
+          }
+
+          const queryHit = this.keyTracker.mapPointPx(queryTipPx.x, queryTipPx.y, keysRes);
           let keyQuadPx: Array<[number, number]> | null = null;
-          if (hit) {
-            const matchedPoly = keysRes.keysByMidi.get(hit.midi);
+          if (queryHit) {
+            const matchedPoly = keysRes.keysByMidi.get(queryHit.midi);
             if (matchedPoly && matchedPoly.quadNorm.length === 4) {
               keyQuadPx = matchedPoly.quadNorm.map(([nx, ny]) => [nx * w, ny * h]);
             }
@@ -777,8 +843,8 @@ export class BrowserPianoEngine {
             rgba,
             w,
             h,
-            det.tipPx,
-            det.dipPx,
+            queryTipPx,
+            queryDipPx,
             keyQuadPx,
             det.fingerScalePx
           );
@@ -791,54 +857,112 @@ export class BrowserPianoEngine {
 
           const rawProb = clamp01(shadowPred.prob);
           const intensity = clamp01(shadowPred.shadowIntensity);
-          const midi = hit && hit.midi >= MIDI_MIN && hit.midi <= MIDI_MAX ? hit.midi : undefined;
 
           // Match per-key threshold to the exact calibration (white vs black) used by shadowPred
           const basePressThresh = clamp(
-            shadowPred.threshold ?? this.shadowNet.getThreshold(hit?.isBlack ?? shadowPred.isDarkKey),
+            shadowPred.threshold ??
+              this.shadowNet.getThreshold(queryHit?.isBlack ?? shadowPred.isDarkKey),
             0.15,
             0.92
           );
 
-          const tipUvValid = Number.isFinite(det.tipUv.u) && Number.isFinite(det.tipUv.v);
-          let slot = this.slotStates.get(det.slotId);
+          const dtMs = existingSlot ? Math.max(8, nowMs - existingSlot.prevTipMs) : 33;
+          const dtSec = clamp(dtMs / 1000.0, 0.008, 0.25);
+          const obs: StabilizerObservation = {
+            u: det.tipUv.u,
+            v: det.tipUv.v,
+            dipU: rawDipU,
+            dipV: rawDipV,
+            score: clamp01(det.score),
+            shadowProb: rawProb,
+            dtSec,
+          };
+
+          let slot = existingSlot;
           if (!slot) {
             slot = {
               pressed: false,
               midi: null,
               lastSeenMs: nowMs,
               emaProb: rawProb,
-              prevTipUv: tipUvValid ? { u: det.tipUv.u, v: det.tipUv.v } : null,
+              prevTipUv: { u: det.tipUv.u, v: det.tipUv.v },
               prevTipMs: nowMs,
               speedKwPerSec: 0,
               onsetFrames: 0,
               releaseFrames: 0,
+              history: [obs],
+              anchor: {
+                initialized: false,
+                stabU: det.tipUv.u,
+                stabV: det.tipUv.v,
+                stabDipU: rawDipU,
+                stabDipV: rawDipV,
+                stationaryProb: 0.6,
+              },
+              pressAnchorUv: null,
+              pendingSlideMidi: null,
+              pendingSlideFrames: 0,
             };
             this.slotStates.set(det.slotId, slot);
           } else {
-            const dtMs = Math.max(8, nowMs - slot.prevTipMs);
-            if (slot.prevTipUv && tipUvValid) {
-              const dtSec = dtMs / 1000.0;
-              const duKw = (det.tipUv.u - slot.prevTipUv.u) / WHITE_W_U;
-              const dvKw = (det.tipUv.v - slot.prevTipUv.v) / WHITE_W_V;
+            slot.history.push(obs);
+            if (slot.history.length > STAB_HISTORY_LEN) {
+              slot.history.shift();
+            }
+          }
+
+          const stabPred = this.stabilizerNet
+            ? await this.stabilizerNet.predict(slot.history)
+            : deterministicStabilizerPredict(slot.history);
+          if (!this.running || this.disposed || token !== this.runToken) return;
+
+          const lock = applyNeuralStationaryLock(
+            slot.anchor,
+            det.tipUv.u,
+            det.tipUv.v,
+            rawDipU,
+            rawDipV,
+            stabPred.corrUKw,
+            stabPred.corrVKw,
+            stabPred.stationaryProb,
+            stabPred.contactProb,
+            rawProb
+          );
+
+          const projStabPx = applyHomography(activeHNormToCam, lock.stabU, lock.stabV);
+          const stabTipPx =
+            Number.isFinite(projStabPx.x) &&
+            Number.isFinite(projStabPx.y) &&
+            (projStabPx.x !== 0 || projStabPx.y !== 0)
+              ? projStabPx
+              : det.tipPx;
+
+          const hit = this.keyTracker.mapPointPx(stabTipPx.x, stabTipPx.y, keysRes);
+          let midi = hit && hit.midi >= MIDI_MIN && hit.midi <= MIDI_MAX ? hit.midi : undefined;
+
+          if (existingSlot) {
+            if (slot.prevTipUv) {
+              const duKw = (lock.stabU - slot.prevTipUv.u) / WHITE_W_U;
+              const dvKw = (lock.stabV - slot.prevTipUv.v) / WHITE_W_V;
               const rawSpeed = Math.hypot(duKw, 0.6 * dvKw) / dtSec;
               if (Number.isFinite(rawSpeed)) {
                 const instSpeed = Math.min(25.0, rawSpeed);
                 slot.speedKwPerSec = 0.55 * instSpeed + 0.45 * slot.speedKwPerSec;
               }
             }
-            const tauMs = rawProb >= slot.emaProb ? 38.0 : 48.0;
+            const fusedProb = lock.fusedShadowProb;
+            const tauMs = fusedProb >= slot.emaProb ? 38.0 : 48.0;
             let alpha = 1.0 - Math.exp(-dtMs / tauMs);
             if (rawProb >= basePressThresh + 0.14) {
               alpha = Math.max(alpha, 0.72);
             }
-            slot.emaProb = clamp01(alpha * rawProb + (1.0 - alpha) * slot.emaProb);
-            if (tipUvValid) {
-              slot.prevTipUv = { u: det.tipUv.u, v: det.tipUv.v };
-            }
-            slot.prevTipMs = nowMs;
-            slot.lastSeenMs = nowMs;
+            slot.emaProb = clamp01(alpha * fusedProb + (1.0 - alpha) * slot.emaProb);
+          } else {
+            slot.emaProb = clamp01(lock.fusedShadowProb);
           }
+          slot.prevTipUv = { u: lock.stabU, v: lock.stabV };
+          slot.prevTipMs = nowMs;
+          slot.lastSeenMs = nowMs;
 
           // Speed-damped press/release hysteresis + brief onset/release debounce
           const speedBoost =
@@ -850,10 +974,33 @@ export class BrowserPianoEngine {
 
           const wasPressed = slot.pressed;
           const prevMidi = slot.midi;
+
+          // Key-boundary hysteresis while holding a key pressed (blocks 2px border wobble flips)
+          if (wasPressed && prevMidi !== null && midi !== undefined && midi !== prevMidi) {
+            const distAnchorU = slot.pressAnchorUv
+              ? Math.abs(lock.stabU - slot.pressAnchorUv.u) / WHITE_W_U
+              : 1.0;
+            if (slot.pendingSlideMidi === midi) {
+              slot.pendingSlideFrames += 1;
+            } else {
+              slot.pendingSlideMidi = midi;
+              slot.pendingSlideFrames = 1;
+            }
+            const allowSlide =
+              lock.stationaryProb < 0.65 &&
+              (distAnchorU >= KEY_SLIDE_ANCHOR_MIN_DU_KW || slot.pendingSlideFrames >= 2);
+            if (!allowSlide) {
+              midi = prevMidi;
+            }
+          } else {
+            slot.pendingSlideMidi = null;
+            slot.pendingSlideFrames = 0;
+          }
+
           let nextPressed = wasPressed;
 
           if (!wasPressed) {
-            if (midi !== undefined && slot.emaProb >= effPressThresh) {
+            if (!det.isCoasted && midi !== undefined && slot.emaProb >= effPressThresh) {
               slot.onsetFrames += 1;
               const strongTap =
                 rawProb >= Math.min(0.95, effPressThresh + 0.14) && slot.speedKwPerSec < 3.0;
@@ -885,13 +1032,19 @@ export class BrowserPianoEngine {
               const hand: Hand = midi < 60 ? 'left' : 'right';
               slot.pressed = true;
               slot.midi = midi;
+              slot.pressAnchorUv = { u: lock.stabU, v: lock.stabV };
+              slot.pendingSlideMidi = null;
+              slot.pendingSlideFrames = 0;
               this.emitNoteOn(midi, vel, hand, det.slotId);
             } else if (prevMidi !== null && prevMidi !== midi) {
-              // Finger slid to a neighboring key while staying pressed
+              // Finger slid intentionally to a neighboring key while staying pressed
               this.emitNoteOff(prevMidi, det.slotId);
               const vel = Math.max(0.35, Math.min(0.98, 0.45 + 0.55 * slot.emaProb));
               const hand: Hand = midi < 60 ? 'left' : 'right';
               slot.midi = midi;
+              slot.pressAnchorUv = { u: lock.stabU, v: lock.stabV };
+              slot.pendingSlideMidi = null;
+              slot.pendingSlideFrames = 0;
               this.emitNoteOn(midi, vel, hand, det.slotId);
             }
           } else if (wasPressed && !nextPressed) {
@@ -900,14 +1053,17 @@ export class BrowserPianoEngine {
             }
             slot.pressed = false;
             slot.midi = null;
+            slot.pressAnchorUv = null;
+            slot.pendingSlideMidi = null;
+            slot.pendingSlideFrames = 0;
           }
 
           activeFingers.push({
             id: det.slotId,
-            u: clamp01(det.tipUv.u),
-            v: clamp01(det.tipUv.v),
-            xNorm: clamp01(det.tipPx.x / w),
-            yNorm: clamp01(det.tipPx.y / h),
+            u: clamp01(lock.stabU),
+            v: clamp01(lock.stabV),
+            xNorm: clamp01(stabTipPx.x / w),
+            yNorm: clamp01(stabTipPx.y / h),
             pressed: slot.pressed,
             midi,
             shadowProb: Number(slot.emaProb.toFixed(3)),

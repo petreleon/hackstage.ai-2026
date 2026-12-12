@@ -1028,7 +1028,7 @@ export class ClientPageTracker {
         { x: tracked.quadDs[3].x * invSx, y: tracked.quadDs[3].y * invSy },
       ];
 
-      // Responsive corner smoothing (instant snap on fresh acquire or > 25px move)
+      // Responsive corner smoothing with stationary deadzone (eliminates 440px quantization shimmer)
       let smoothFull = rawFull;
       if (this.prevCornersFull) {
         let maxShift = 0;
@@ -1036,26 +1036,18 @@ export class ClientPageTracker {
           const d = hypotPt(rawFull[i], this.prevCornersFull[i]);
           if (d > maxShift) maxShift = d;
         }
-        if (maxShift < 25.0) {
-          const alpha = maxShift < 0.8 ? 0.30 : clamp(0.55 + 0.04 * maxShift, 0.55, 0.90);
-          smoothFull = [
-            {
-              x: (1 - alpha) * this.prevCornersFull[0].x + alpha * rawFull[0].x,
-              y: (1 - alpha) * this.prevCornersFull[0].y + alpha * rawFull[0].y,
-            },
-            {
-              x: (1 - alpha) * this.prevCornersFull[1].x + alpha * rawFull[1].x,
-              y: (1 - alpha) * this.prevCornersFull[1].y + alpha * rawFull[1].y,
-            },
-            {
-              x: (1 - alpha) * this.prevCornersFull[2].x + alpha * rawFull[2].x,
-              y: (1 - alpha) * this.prevCornersFull[2].y + alpha * rawFull[2].y,
-            },
-            {
-              x: (1 - alpha) * this.prevCornersFull[3].x + alpha * rawFull[3].x,
-              y: (1 - alpha) * this.prevCornersFull[3].y + alpha * rawFull[3].y,
-            },
-          ];
+        if (maxShift < 0.45) {
+          smoothFull = this.prevCornersFull;
+        } else if (maxShift < 25.0) {
+          const alpha =
+            maxShift < 1.2
+              ? 0.12
+              : clamp(0.18 + 0.045 * (maxShift - 1.2), 0.18, 0.90);
+          const blend = (idx: number): Pt2 => ({
+            x: (1 - alpha) * this.prevCornersFull![idx].x + alpha * rawFull[idx].x,
+            y: (1 - alpha) * this.prevCornersFull![idx].y + alpha * rawFull[idx].y,
+          });
+          smoothFull = [blend(0), blend(1), blend(2), blend(3)];
         }
       }
 

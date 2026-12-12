@@ -26,7 +26,37 @@ export interface BrowserFingerDetection {
   tipPx: { x: number; y: number };
   dipPx: { x: number; y: number };
   tipUv: { u: number; v: number };
+  dipUv: { u: number; v: number };
   fingerScalePx: number;
+  isCoasted?: boolean;
+}
+
+export interface StabilizerObservation {
+  u: number;
+  v: number;
+  dipU: number;
+  dipV: number;
+  score: number;
+  shadowProb: number;
+  dtSec: number;
+}
+
+export interface StabilizerPrediction {
+  corrUKw: number;
+  corrVKw: number;
+  stationaryProb: number;
+  contactProb: number;
+  latencyMs: number;
+  usedModel: boolean;
+}
+
+export interface FingerAnchorState {
+  initialized: boolean;
+  stabU: number;
+  stabV: number;
+  stabDipU: number;
+  stabDipV: number;
+  stationaryProb: number;
 }
 
 export interface ShadowPrediction {
@@ -48,6 +78,12 @@ const DEFAULT_SFN_MODEL_URL = '/models/sheet_finger_net.tflite';
 const DEFAULT_SFN_META_URL = '/models/sheet_finger_net_meta.json';
 const DEFAULT_SHADOW_MODEL_URL = '/models/bent_contact_shadow.tflite';
 const DEFAULT_SHADOW_META_URL = '/models/bent_contact_shadow_meta.json';
+const DEFAULT_STAB_MODEL_URL = '/models/finger_stabilizer.tflite';
+const DEFAULT_STAB_META_URL = '/models/finger_stabilizer_meta.json';
+
+const STAB_WINDOW_LEN = 8;
+const STAB_NUM_FEATURES = 10;
+const STAB_MAX_CORR_KW = 1.5;
 
 let liteRtInitPromise: Promise<void> | null = null;
 
@@ -157,6 +193,10 @@ interface FingerTrackSlot {
   slotId: number;
   u: number;
   v: number;
+  dipU: number;
+  dipV: number;
+  lastScore: number;
+  fingerScalePx: number;
   missed: number;
 }
 
@@ -313,8 +353,11 @@ export class SheetFingerNetV72Browser {
     }
 
     if (peakIndices.length === 0) {
-      this.ageUnmatchedTracks(new Set());
-      return [];
+      const matchedEmpty = new Set<number>();
+      this.ageUnmatchedTracks(matchedEmpty);
+      const coasted: BrowserFingerDetection[] = [];
+      this.appendCoastedDetections(matchedEmpty, H_normToCam, coasted);
+      return coasted;
     }
 
     peakIndices.sort((a, b) => probs[b] - probs[a]);
@@ -332,6 +375,7 @@ export class SheetFingerNetV72Browser {
       tipRectX: number;
       tipRectY: number;
       tipUv: { u: number; v: number };
+      dipUv: { u: number; v: number };
       dipPx: { x: number; y: number };
       tipPx: { x: number; y: number };
       fingerScalePx: number;
@@ -451,6 +495,7 @@ export class SheetFingerNetV72Browser {
         tipRectX: tipRx,
         tipRectY: tipRy,
         tipUv: { u: tipU, v: tipV },
+        dipUv: { u: dipU, v: dipV },
         tipPx,
         dipPx,
         fingerScalePx,
@@ -459,8 +504,8 @@ export class SheetFingerNetV72Browser {
       if (accepted.length >= maxTips) break;
     }
 
-    // 3. Persistent slotId association (greedy min-distance matching in sheet UV space)
-    const maxMatchDist = 2.4 * WHITE_KEY_W_U;
+    // 3. Persistent slotId association (tighter 1.35 * WHITE_KEY_W_U radius to prevent adjacent-finger swaps)
+    const maxMatchDist = 1.35 * WHITE_KEY_W_U;
     const pairs: Array<{ ti: number; di: number; dist: number }> = [];
     for (let ti = 0; ti < this.tracks.length; ti++) {
       const tr = this.tracks[ti];
@@ -481,12 +526,21 @@ export class SheetFingerNetV72Browser {
       if (matchedTracks.has(ti) || detSlotIds[di] >= 0) continue;
       matchedTracks.add(ti);
       const tr = this.tracks[ti];
-      tr.u = accepted[di].tipUv.u;
-      tr.v = accepted[di].tipUv.v;
+      const det = accepted[di];
+      tr.u = det.tipUv.u;
+      tr.v = det.tipUv.v;
+      tr.dipU = det.dipUv.u;
+      tr.dipV = det.dipUv.v;
+      tr.lastScore = det.score;
+      tr.fingerScalePx = det.fingerScalePx;
       tr.missed = 0;
       detSlotIds[di] = tr.slotId;
     }
 
+    const coastedMatchedIds = new Set<number>();
+    for (const ti of matchedTracks) {
+      coastedMatchedIds.add(this.tracks[ti].slotId);
+    }
     this.ageUnmatchedTracks(matchedTracks);
 
     // Allocate free compact slot IDs (1..10, then ascending) for newly appeared detections
@@ -500,27 +554,67 @@ export class SheetFingerNetV72Browser {
 
     const results: BrowserFingerDetection[] = [];
     for (let di = 0; di < accepted.length; di++) {
+      const det = accepted[di];
       let slotId = detSlotIds[di];
       if (slotId < 0) {
         slotId = allocSlotId();
         this.tracks.push({
           slotId,
-          u: accepted[di].tipUv.u,
-          v: accepted[di].tipUv.v,
+          u: det.tipUv.u,
+          v: det.tipUv.v,
+          dipU: det.dipUv.u,
+          dipV: det.dipUv.v,
+          lastScore: det.score,
+          fingerScalePx: det.fingerScalePx,
           missed: 0,
         });
       }
       results.push({
         slotId,
-        score: accepted[di].score,
-        tipPx: accepted[di].tipPx,
-        dipPx: accepted[di].dipPx,
-        tipUv: accepted[di].tipUv,
-        fingerScalePx: accepted[di].fingerScalePx,
+        score: det.score,
+        tipPx: det.tipPx,
+        dipPx: det.dipPx,
+        tipUv: det.tipUv,
+        dipUv: det.dipUv,
+        fingerScalePx: det.fingerScalePx,
+        isCoasted: false,
       });
     }
 
+    this.appendCoastedDetections(coastedMatchedIds, H_normToCam, results);
     return results;
+  }
+
+  private appendCoastedDetections(
+    matchedSlotIds: Set<number>,
+    H_normToCam: Float64Array,
+    out: BrowserFingerDetection[],
+  ): void {
+    for (let i = 0; i < this.tracks.length; i++) {
+      const tr = this.tracks[i];
+      if (matchedSlotIds.has(tr.slotId)) continue;
+      if (tr.missed !== 1 || tr.lastScore < 0.55) continue;
+      const tipPx = projectHomography(H_normToCam, tr.u, tr.v);
+      const dipPx = projectHomography(H_normToCam, tr.dipU, tr.dipV);
+      if (
+        !Number.isFinite(tipPx.x) ||
+        !Number.isFinite(tipPx.y) ||
+        !Number.isFinite(dipPx.x) ||
+        !Number.isFinite(dipPx.y)
+      ) {
+        continue;
+      }
+      out.push({
+        slotId: tr.slotId,
+        score: tr.lastScore * Math.pow(0.75, tr.missed),
+        tipPx,
+        dipPx,
+        tipUv: { u: tr.u, v: tr.v },
+        dipUv: { u: tr.dipU, v: tr.dipV },
+        fingerScalePx: tr.fingerScalePx,
+        isCoasted: true,
+      });
+    }
   }
 
   private ageUnmatchedTracks(matchedTrackIndices: Set<number>): void {
@@ -808,6 +902,294 @@ export class BentContactShadowBrowser {
       isDarkKey,
       latencyMs,
     };
+  }
+
+  dispose(): void {
+    if (!this.disposed) {
+      this.disposed = true;
+      if (!this.model.deleted) {
+        this.model.delete();
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// FingerStabilizerBrowser ([1, 8, 10] -> [1, 4]) + Neural Stationary Anchor Lock
+// ---------------------------------------------------------------------------
+interface FingerStabilizerMeta {
+  model_version: string;
+  max_corr_kw: number;
+}
+
+/**
+ * Update per-slot stabilized UV + fused contact probability with a neural-gated
+ * stationary anchor lock (identical law to `backend/finger_stabilizer_inference.py`).
+ */
+export function applyNeuralStationaryLock(
+  state: FingerAnchorState,
+  rawU: number,
+  rawV: number,
+  rawDipU: number,
+  rawDipV: number,
+  corrUKw: number,
+  corrVKw: number,
+  stationaryProb: number,
+  contactProb: number,
+  rawShadowProb: number,
+): {
+  stabU: number;
+  stabV: number;
+  stabDipU: number;
+  stabDipV: number;
+  stationaryProb: number;
+  fusedShadowProb: number;
+} {
+  const ru = Number.isFinite(rawU) ? rawU : 0.5;
+  const rv = Number.isFinite(rawV) ? rawV : 0.5;
+  const rdu = Number.isFinite(rawDipU) ? rawDipU : ru;
+  const rdv = Number.isFinite(rawDipV) ? rawDipV : rv;
+  const cu = clamp(Number.isFinite(corrUKw) ? corrUKw : 0, -STAB_MAX_CORR_KW, STAB_MAX_CORR_KW);
+  const cv = clamp(Number.isFinite(corrVKw) ? corrVKw : 0, -STAB_MAX_CORR_KW, STAB_MAX_CORR_KW);
+  const pStill = clamp(Number.isFinite(stationaryProb) ? stationaryProb : 0, 0, 1);
+  const cProb = clamp(Number.isFinite(contactProb) ? contactProb : 0, 0, 1);
+  const rSh = clamp(Number.isFinite(rawShadowProb) ? rawShadowProb : 0, 0, 1);
+
+  const uNn = ru + cu * WHITE_KEY_W_U;
+  const vNn = rv + cv * WHITE_KEY_W_V;
+
+  if (!state.initialized) {
+    state.initialized = true;
+    state.stabU = uNn;
+    state.stabV = vNn;
+    state.stabDipU = rdu;
+    state.stabDipV = rdv;
+  } else {
+    const distKw = Math.hypot(
+      (uNn - state.stabU) / WHITE_KEY_W_U,
+      (vNn - state.stabV) / WHITE_KEY_W_V,
+    );
+    let alpha: number;
+    if (pStill >= 0.72 && distKw < 0.085) {
+      alpha = 0.0;
+    } else if (pStill >= 0.65 && distKw < 0.26) {
+      alpha = clamp(0.05 + 0.10 * ((distKw - 0.085) / 0.175), 0.04, 0.16);
+    } else if (pStill >= 0.45 && distKw < 0.40) {
+      alpha = clamp(0.22 + 0.48 * (1.0 - pStill) + 0.35 * distKw, 0.20, 0.78);
+    } else {
+      alpha = clamp(0.75 + 0.23 * (1.0 - pStill), 0.75, 0.98);
+    }
+
+    state.stabU += alpha * (uNn - state.stabU);
+    state.stabV += alpha * (vNn - state.stabV);
+    const dipAlpha = alpha === 0.0 ? 0.04 : alpha;
+    state.stabDipU += dipAlpha * (rdu - state.stabDipU);
+    state.stabDipV += dipAlpha * (rdv - state.stabDipV);
+  }
+
+  state.stationaryProb = pStill;
+  const nnWeight = pStill >= 0.65 ? 0.55 : 0.35;
+  const fusedShadowProb = clamp((1.0 - nnWeight) * rSh + nnWeight * cProb, 0, 1);
+
+  return {
+    stabU: state.stabU,
+    stabV: state.stabV,
+    stabDipU: state.stabDipU,
+    stabDipV: state.stabDipV,
+    stationaryProb: pStill,
+    fusedShadowProb,
+  };
+}
+
+/** Deterministic fallback prediction when optional stabilizer model is unavailable. */
+export function deterministicStabilizerPredict(
+  history: readonly StabilizerObservation[],
+): StabilizerPrediction {
+  const n = history.length;
+  if (n <= 0) {
+    return { corrUKw: 0, corrVKw: 0, stationaryProb: 0.5, contactProb: 0, latencyMs: 0, usedModel: false };
+  }
+  const last = history[n - 1];
+  if (n === 1) {
+    return {
+      corrUKw: 0,
+      corrVKw: 0,
+      stationaryProb: 0.6,
+      contactProb: clamp(Number.isFinite(last.shadowProb) ? last.shadowProb : 0, 0, 1),
+      latencyMs: 0,
+      usedModel: false,
+    };
+  }
+  const kStart = Math.max(0, n - 5);
+  const us: number[] = [];
+  const vs: number[] = [];
+  const shs: number[] = [];
+  for (let i = kStart; i < n; i++) {
+    us.push(Number.isFinite(history[i].u) ? history[i].u : last.u);
+    vs.push(Number.isFinite(history[i].v) ? history[i].v : last.v);
+    shs.push(clamp(Number.isFinite(history[i].shadowProb) ? history[i].shadowProb : 0, 0, 1));
+  }
+  us.sort((a, b) => a - b);
+  vs.sort((a, b) => a - b);
+  shs.sort((a, b) => a - b);
+  const mid = (us.length / 2) | 0;
+  const medU = us[mid];
+  const medV = vs[mid];
+  const medSh = shs[(shs.length / 2) | 0];
+  const dispKw = Math.hypot((last.u - medU) / WHITE_KEY_W_U, (last.v - medV) / WHITE_KEY_W_V);
+  const pStill = sigmoid((0.20 - dispKw) * 16.0);
+  return {
+    corrUKw: clamp((medU - last.u) / WHITE_KEY_W_U, -STAB_MAX_CORR_KW, STAB_MAX_CORR_KW) * pStill,
+    corrVKw: clamp((medV - last.v) / WHITE_KEY_W_V, -STAB_MAX_CORR_KW, STAB_MAX_CORR_KW) * pStill,
+    stationaryProb: pStill,
+    contactProb: medSh,
+    latencyMs: 0,
+    usedModel: false,
+  };
+}
+
+export class FingerStabilizerBrowser {
+  readonly version: string;
+  readonly maxCorrKw: number;
+
+  private readonly model: CompiledModel;
+  private readonly winBuf = new Float32Array(STAB_WINDOW_LEN * STAB_NUM_FEATURES);
+  private disposed = false;
+
+  private constructor(model: CompiledModel, meta: Partial<FingerStabilizerMeta>) {
+    this.model = model;
+    this.version = typeof meta.model_version === 'string' && meta.model_version.length > 0
+      ? meta.model_version
+      : 'FingerStabilizerNet-v1.0';
+    this.maxCorrKw = parseFinite(meta.max_corr_kw, STAB_MAX_CORR_KW, 0.2, 3.0);
+  }
+
+  static async loadOptional(
+    modelUrl: string = DEFAULT_STAB_MODEL_URL,
+    metaUrl: string = DEFAULT_STAB_META_URL,
+  ): Promise<FingerStabilizerBrowser | null> {
+    try {
+      await ensureLiteRtLoaded();
+      const [model, meta] = await Promise.all([
+        loadAndCompile(modelUrl, { accelerator: 'wasm' }),
+        fetchJsonOptional<FingerStabilizerMeta>(metaUrl),
+      ]);
+      const inDetails = model.getInputDetails();
+      const outDetails = model.getOutputDetails();
+      const inShape = inDetails[0]?.shape;
+      const outShape = outDetails[0]?.shape;
+      if (
+        !inShape ||
+        inShape.length !== 3 ||
+        inShape[1] !== STAB_WINDOW_LEN ||
+        inShape[2] !== STAB_NUM_FEATURES ||
+        !outShape ||
+        outShape.length !== 2 ||
+        outShape[1] !== 4
+      ) {
+        model.delete();
+        return null;
+      }
+      return new FingerStabilizerBrowser(model, meta);
+    } catch {
+      return null;
+    }
+  }
+
+  private buildFeatureWindow(history: readonly StabilizerObservation[]): Float32Array {
+    this.winBuf.fill(0);
+    const n = history.length;
+    if (n <= 0) return this.winBuf;
+
+    const start = n > STAB_WINDOW_LEN ? n - STAB_WINDOW_LEN : 0;
+    const m = n - start;
+    const pad = STAB_WINDOW_LEN - m;
+    const last = history[n - 1];
+    const lastU = Number.isFinite(last.u) ? last.u : 0;
+    const lastV = Number.isFinite(last.v) ? last.v : 0;
+
+    for (let k = 0; k < STAB_WINDOW_LEN; k++) {
+      const isPad = k < pad;
+      const cur = isPad ? history[start] : history[start + (k - pad)];
+      const prev = k === 0 || (k - 1) < pad ? history[start] : history[start + (k - 1 - pad)];
+
+      const curU = Number.isFinite(cur.u) ? cur.u : 0;
+      const curV = Number.isFinite(cur.v) ? cur.v : 0;
+      const prevU = Number.isFinite(prev.u) ? prev.u : curU;
+      const prevV = Number.isFinite(prev.v) ? prev.v : curV;
+      const dipU = Number.isFinite(cur.dipU) ? cur.dipU : curU;
+      const dipV = Number.isFinite(cur.dipV) ? cur.dipV : curV;
+      const rawDt = Number.isFinite(cur.dtSec) && cur.dtSec > 0 ? cur.dtSec : 0.033;
+      const dt = clamp(rawDt, 0.008, 0.25);
+
+      const relU = clamp((curU - lastU) / WHITE_KEY_W_U, -4.0, 4.0);
+      const relV = clamp((curV - lastV) / WHITE_KEY_W_V, -4.0, 4.0);
+      const velU = k === 0 || isPad ? 0.0 : clamp(((curU - prevU) / WHITE_KEY_W_U) / dt, -25.0, 25.0) / 10.0;
+      const velV = k === 0 || isPad ? 0.0 : clamp(((curV - prevV) / WHITE_KEY_W_V) / dt, -25.0, 25.0) / 10.0;
+      const speed = clamp(Math.hypot(velU, 0.7 * velV), 0.0, 3.5);
+      const detScore = clamp(Number.isFinite(cur.score) ? cur.score : 0, 0.0, 1.0);
+      const shadowProb = clamp(Number.isFinite(cur.shadowProb) ? cur.shadowProb : 0, 0.0, 1.0);
+      const dipDu = clamp((curU - dipU) / WHITE_KEY_W_U, -2.5, 2.5);
+      const dipDv = clamp((curV - dipV) / WHITE_KEY_W_V, -2.5, 2.5);
+      const dtNorm = isPad ? 0.0 : clamp(dt / 0.05, 0.1, 4.0);
+
+      const base = k * STAB_NUM_FEATURES;
+      this.winBuf[base + 0] = Number.isFinite(relU) ? relU : 0;
+      this.winBuf[base + 1] = Number.isFinite(relV) ? relV : 0;
+      this.winBuf[base + 2] = Number.isFinite(velU) ? velU : 0;
+      this.winBuf[base + 3] = Number.isFinite(velV) ? velV : 0;
+      this.winBuf[base + 4] = Number.isFinite(speed) ? speed : 0;
+      this.winBuf[base + 5] = Number.isFinite(detScore) ? detScore : 0;
+      this.winBuf[base + 6] = Number.isFinite(shadowProb) ? shadowProb : 0;
+      this.winBuf[base + 7] = Number.isFinite(dipDu) ? dipDu : 0;
+      this.winBuf[base + 8] = Number.isFinite(dipDv) ? dipDv : 0;
+      this.winBuf[base + 9] = Number.isFinite(dtNorm) ? dtNorm : 0;
+    }
+
+    return this.winBuf;
+  }
+
+  async predict(history: readonly StabilizerObservation[]): Promise<StabilizerPrediction> {
+    if (this.disposed || history.length === 0) {
+      return deterministicStabilizerPredict(history);
+    }
+
+    const t0 = performance.now();
+    const feats = this.buildFeatureWindow(history);
+
+    let tIn: Tensor | null = null;
+    let outs: Tensor[] = [];
+    try {
+      tIn = new Tensor(feats, [1, STAB_WINDOW_LEN, STAB_NUM_FEATURES]);
+      outs = await this.model.run([tIn]);
+      if (this.disposed || outs.length === 0 || !outs[0]) {
+        return deterministicStabilizerPredict(history);
+      }
+      const rawOut = await outs[0].data();
+      if (rawOut.length < 4) {
+        return deterministicStabilizerPredict(history);
+      }
+      const r0 = Number(rawOut[0]);
+      const r1 = Number(rawOut[1]);
+      const r2 = Number(rawOut[2]);
+      const r3 = Number(rawOut[3]);
+      if (!Number.isFinite(r0) || !Number.isFinite(r1) || !Number.isFinite(r2) || !Number.isFinite(r3)) {
+        return deterministicStabilizerPredict(history);
+      }
+      return {
+        corrUKw: clamp(r0 * this.maxCorrKw, -this.maxCorrKw, this.maxCorrKw),
+        corrVKw: clamp(r1 * this.maxCorrKw, -this.maxCorrKw, this.maxCorrKw),
+        stationaryProb: sigmoid(r2),
+        contactProb: sigmoid(r3),
+        latencyMs: performance.now() - t0,
+        usedModel: true,
+      };
+    } catch {
+      return deterministicStabilizerPredict(history);
+    } finally {
+      safeDeleteTensor(tIn);
+      for (let i = 0; i < outs.length; i++) safeDeleteTensor(outs[i]);
+    }
   }
 
   dispose(): void {
