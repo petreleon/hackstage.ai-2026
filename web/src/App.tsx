@@ -14,7 +14,9 @@ import {
   DEFAULT_PAPER_WS_URL,
   PaperPianoBridge,
   createInitialSimulatedStatus,
+  type PaperCommandAction,
 } from './services/paperBridge';
+import { BrowserPianoEngine } from './vision/browserPianoEngine';
 import type {
   ActiveKeyState,
   Hand,
@@ -50,12 +52,15 @@ export const App: React.FC = () => {
   const [songs, setSongs] = useState<Song[]>(() => BUILTIN_SONGS);
   const [activeSong, setActiveSong] = useState<Song>(() => BUILTIN_SONGS[0]);
 
-  // Core playback engine & bridge refs
+  // Core playback engine & vision engine refs
   const engineRef = useRef<PlaybackEngine | null>(null);
   if (!engineRef.current) {
     engineRef.current = new PlaybackEngine(BUILTIN_SONGS[0]);
   }
   const bridgeRef = useRef<PaperPianoBridge | null>(null);
+  const browserEngineRef = useRef<BrowserPianoEngine | null>(null);
+  const browserVideoRef = useRef<HTMLVideoElement | null>(null);
+  const engineModeRef = useRef<'browser' | 'ws' | 'sim'>('sim');
 
   // High-frequency refs read directly inside rAF canvas
   const currentTimeRef = useRef<number>(0);
@@ -302,8 +307,35 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Wire PaperPianoBridge + Auto-Connect Live Backend (with silent Simulator fallback) + Web MIDI API
+  // Wire BrowserPianoEngine (0-Python LiteRT WASM) + PaperPianoBridge (optional WS / Sim / Web MIDI)
   useEffect(() => {
+    const browserEngine = new BrowserPianoEngine({
+      onNoteOn: (midi, velocity, _hand, fingerId) => {
+        const tag = fingerId !== undefined ? `browser:${fingerId}` : 'browser';
+        triggerUserNoteOn(midi, velocity, 'paper', tag);
+      },
+      onNoteOff: (midi, fingerId) => {
+        const tag = fingerId !== undefined ? `browser:${fingerId}` : 'browser';
+        triggerUserNoteOff(midi, tag);
+      },
+      onStatus: (nextStatus) => {
+        const activeOrStarting =
+          nextStatus.state !== 'DISCONNECTED' ||
+          Boolean(nextStatus.browserLoading) ||
+          Boolean(nextStatus.browserError);
+        if (activeOrStarting) {
+          if (engineModeRef.current !== 'browser') {
+            engineModeRef.current = 'browser';
+            bridgeRef.current?.disconnect();
+          }
+          setPaperStatus(nextStatus);
+        } else if (engineModeRef.current === 'browser') {
+          setPaperStatus(nextStatus);
+        }
+      },
+    });
+    browserEngineRef.current = browserEngine;
+
     const bridge = new PaperPianoBridge(
       {
         onNoteOn: (midi, velocity, source) => {
@@ -313,7 +345,10 @@ export const App: React.FC = () => {
           triggerUserNoteOff(midi, source);
         },
         onStatusChange: (nextStatus) => {
-          setPaperStatus(nextStatus);
+          if (engineModeRef.current === 'browser') return;
+          const nextMode: 'ws' | 'sim' = nextStatus.simulated ? 'sim' : 'ws';
+          engineModeRef.current = nextMode;
+          setPaperStatus({ ...nextStatus, engineMode: nextMode });
         },
         onMidiDevicesChange: (devices) => {
           setMidiDevices(devices);
@@ -323,11 +358,15 @@ export const App: React.FC = () => {
     );
     bridgeRef.current = bridge;
 
-    // Auto-connect to live Python vision backend; fall back silently to Demo Simulator if offline
+    // Auto-connect to optional Python WS backend; fall back silently to Demo Simulator if offline
     bridge.connectOrFallbackToSim(DEFAULT_PAPER_WS_URL);
     void bridge.initWebMidi();
 
     return () => {
+      browserEngine.dispose();
+      if (browserEngineRef.current === browserEngine) {
+        browserEngineRef.current = null;
+      }
       bridge.dispose();
       if (bridgeRef.current === bridge) {
         bridgeRef.current = null;
@@ -542,6 +581,78 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const handleStartBrowserAi = useCallback(() => {
+    void pianoSynth.ensureResumed();
+    setPaperHudOpen(true);
+    engineModeRef.current = 'browser';
+    bridgeRef.current?.disconnect();
+
+    const launch = () => {
+      const videoEl = browserVideoRef.current;
+      const engine = browserEngineRef.current;
+      if (!videoEl || !engine) return;
+      void engine.startCamera(videoEl, engine.getCameraFacing());
+    };
+
+    if (browserVideoRef.current) {
+      launch();
+    } else {
+      window.requestAnimationFrame(launch);
+    }
+  }, []);
+
+  const handleStopBrowserAi = useCallback(() => {
+    browserEngineRef.current?.stop();
+    engineModeRef.current = 'sim';
+    bridgeRef.current?.setSimulated(true);
+  }, []);
+
+  const handleFlipCamera = useCallback(() => {
+    const engine = browserEngineRef.current;
+    if (!engine) return;
+    const nextFacing = engine.getCameraFacing() === 'environment' ? 'user' : 'environment';
+    void engine.setFacing(nextFacing);
+  }, []);
+
+  const handleConnectWs = useCallback((url: string) => {
+    browserEngineRef.current?.stop();
+    engineModeRef.current = 'ws';
+    bridgeRef.current?.connect(url);
+  }, []);
+
+  const handleDisconnectWs = useCallback(() => {
+    engineModeRef.current = 'ws';
+    bridgeRef.current?.disconnect();
+  }, []);
+
+  const handleToggleSimulated = useCallback((enabled: boolean) => {
+    if (enabled) {
+      browserEngineRef.current?.stop();
+      engineModeRef.current = 'sim';
+      bridgeRef.current?.setSimulated(true);
+    } else {
+      bridgeRef.current?.setSimulated(false);
+    }
+  }, []);
+
+  const handleSendPaperCommand = useCallback((action: PaperCommandAction, value?: unknown) => {
+    if (engineModeRef.current === 'browser') {
+      const engine = browserEngineRef.current;
+      if (!engine) return;
+      if (action === 'start_recording') {
+        engine.startRecording();
+      } else if (action === 'stop_recording') {
+        engine.stopRecording();
+      } else if (action === 'reset_keys') {
+        engine.resetKeys();
+      } else if (action === 'set_dark_boost') {
+        engine.setDarkBoost(Boolean(value));
+      }
+      return;
+    }
+    bridgeRef.current?.sendCommand(action, value);
+  }, []);
+
   const handleExitProject = useCallback(() => {
     if (exitedRef.current) return;
     exitedRef.current = true;
@@ -549,6 +660,7 @@ export const App: React.FC = () => {
     pianoSynth.stopAll();
     engineRef.current?.setPlaying(false);
     clearAllHeldKeys();
+    browserEngineRef.current?.stop();
     bridgeRef.current?.shutdownBackend();
 
     if (typeof fetch === 'function') {
@@ -752,17 +864,21 @@ export const App: React.FC = () => {
             </div>
           )}
 
-        {/* Dockable Paper Piano A4 Vision PiP HUD */}
+        {/* Dockable Paper Piano A4 Vision PiP HUD (Browser AI + Optional Python WS + Sim) */}
         <PaperCamHud
           open={paperHudOpen}
           status={paperStatus}
           activeKeys={activeKeys}
           waitingMidis={snapshot.waitingMidis}
+          browserVideoRef={browserVideoRef}
           onClose={() => setPaperHudOpen(false)}
-          onConnect={(url) => bridgeRef.current?.connect(url)}
-          onDisconnect={() => bridgeRef.current?.disconnect()}
-          onToggleSimulated={(enabled) => bridgeRef.current?.setSimulated(enabled)}
-          onSendCommand={(action, value) => bridgeRef.current?.sendCommand(action, value)}
+          onStartBrowserAi={handleStartBrowserAi}
+          onStopBrowserAi={handleStopBrowserAi}
+          onFlipCamera={handleFlipCamera}
+          onConnect={handleConnectWs}
+          onDisconnect={handleDisconnectWs}
+          onToggleSimulated={handleToggleSimulated}
+          onSendCommand={handleSendPaperCommand}
         />
       </main>
 

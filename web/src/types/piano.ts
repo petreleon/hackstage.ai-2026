@@ -13,7 +13,7 @@ export type PaperLockState = 'DISCONNECTED' | 'SEARCHING' | 'HOLD' | 'LOCKED';
 
 export type PaperBendSim = 'none' | 'arch' | 'crease' | 'wave';
 
-export type PaperSourceMode = 'camera' | 'video' | 'sim';
+export type PaperSourceMode = 'browser' | 'camera' | 'video' | 'sim';
 
 /** Individually tracked polygon for one of the 25 A4 piano keys (supports bent/curved sheets). */
 export interface TrackedKeyPolygon {
@@ -172,6 +172,14 @@ export interface PaperStatus {
   recordingDir?: string | null;
   /** Relative path of the most recently completed recording directory (null if none yet). */
   lastRecordingDir?: string | null;
+  /** Active vision engine backend ('browser' = client LiteRT WASM, 'ws' = Python WS, 'sim' = demo simulator). */
+  engineMode?: 'browser' | 'ws' | 'sim';
+  /** Active camera facing mode when running in Browser AI mode. */
+  cameraFacing?: 'environment' | 'user';
+  /** True while Browser AI LiteRT WASM models or camera stream are initializing. */
+  browserLoading?: boolean;
+  /** Non-fatal error string if Browser AI camera or model loading fails. */
+  browserError?: string | null;
 }
 
 /** Immutable snapshot of PlaybackEngine state synchronized into React UI. */

@@ -1,0 +1,164 @@
+{
+  "model_name": "SheetFingerNet",
+  "model_version": "7.2.0-stride2-soft3x3-dotlock",
+  "arch": "v72",
+  "rect_w": 256,
+  "rect_h": 192,
+  "stride": 2,
+  "grid_w": 128,
+  "grid_h": 96,
+  "soft_3x3_decode": true,
+  "static_dot_lock": true,
+  "u_min": -0.15,
+  "u_max": 1.15,
+  "v_min": -0.22,
+  "v_max": 1.22,
+  "output_channels": 9,
+  "output_is_logits": true,
+  "calibration_folded": true,
+  "calibrated_threshold": 0.5,
+  "param_count": 233457,
+  "tflite_bytes": 931428,
+  "exported_utc": "2026-12-10T13:35:15.251766+00:00",
+  "epoch": 35,
+  "temperature": 0.7,
+  "logit_bias": 1.363026,
+  "raw_tau": -0.954119,
+  "bake_parity_max_diff": 2.9e-06,
+  "val_at_p050": {
+    "tp": 3787.0,
+    "fp": 1272.0,
+    "fn": 1489.0,
+    "precision": 0.748566910456612,
+    "recall": 0.7177786201667931,
+    "f1": 0.7328495403967102,
+    "neg_frames": 149.0,
+    "neg_fp_frames": 0.0,
+    "bare_paper_fp_rate": 0.0,
+    "mean_tip_err_px": 2.5018147881403974,
+    "mean_dip_err_px": 3.621512974619007,
+    "mean_pip_err_px": 6.402632819197539,
+    "mean_mcp_err_px": 9.790519688310491
+  },
+  "val_aug_at_p050": {
+    "tp": 2149.0,
+    "fp": 1031.0,
+    "fn": 1216.0,
+    "precision": 0.6757861635220126,
+    "recall": 0.638632986627043,
+    "f1": 0.6566844919786097,
+    "neg_frames": 0.0,
+    "neg_fp_frames": 0.0,
+    "bare_paper_fp_rate": 0.0,
+    "mean_tip_err_px": 2.475247188264353,
+    "mean_dip_err_px": 4.240052229312715,
+    "mean_pip_err_px": 7.3431845531522875,
+    "mean_mcp_err_px": 11.148254251100527
+  },
+  "bare_paper_fp_rate": 0.0,
+  "blender_stats": {
+    "dataset_litert_2k": {
+      "manifest_total": 2000,
+      "excluded_test_or_unseen": 300,
+      "usable_train_pool": 1700
+    },
+    "dataset_v51_diverse": {
+      "manifest_total": 3600,
+      "excluded_test_or_unseen": 400,
+      "usable_train_pool": 3200
+    },
+    "dataset_v60_topdown": {
+      "manifest_total": 1200,
+      "excluded_test_or_unseen": 200,
+      "usable_train_pool": 1000
+    }
+  },
+  "real_stats": {
+    "session_20261202_1504": {
+      "total_events": 2806,
+      "positives": 683,
+      "hard_negatives": 667,
+      "tr_pos": 594,
+      "va_pos": 89,
+      "tr_neg": 580,
+      "va_neg": 87
+    },
+    "session_20261202_1730": {
+      "total_events": 209,
+      "positives": 0,
+      "hard_negatives": 150,
+      "tr_pos": 0,
+      "va_pos": 0,
+      "tr_neg": 130,
+      "va_neg": 20
+    },
+    "session_20261202_1815": {
+      "total_events": 898,
+      "positives": 581,
+      "hard_negatives": 66,
+      "tr_pos": 505,
+      "va_pos": 76,
+      "tr_neg": 57,
+      "va_neg": 9
+    },
+    "session_20261202_2013": {
+      "total_events": 378,
+      "positives": 112,
+      "hard_negatives": 211,
+      "tr_pos": 97,
+      "va_pos": 15,
+      "tr_neg": 184,
+      "va_neg": 27
+    },
+    "session_20261205_2156_v414": {
+      "total_events": 529,
+      "positives": 268,
+      "hard_negatives": 108,
+      "tr_pos": 233,
+      "va_pos": 35,
+      "tr_neg": 94,
+      "va_neg": 14
+    },
+    "session_20261206_1425_v51": {
+      "total_events": 189,
+      "positives": 91,
+      "hard_negatives": 81,
+      "tr_pos": 79,
+      "va_pos": 12,
+      "tr_neg": 70,
+      "va_neg": 11
+    },
+    "session_blackkeys": {
+      "total_events": 572,
+      "positives": 300,
+      "hard_negatives": 110,
+      "tr_pos": 261,
+      "va_pos": 39,
+      "tr_neg": 96,
+      "va_neg": 14
+    }
+  },
+  "latency_ms": {
+    "backend": "ai_edge_litert",
+    "warp_ms_median": 0.832,
+    "infer_ms_median": 5.195,
+    "decode_ms_median": 0.292,
+    "total_ms_median": 6.353,
+    "total_ms_mean": 6.916
+  },
+  "tflite_val_at_p050": {
+    "tp": 3789.0,
+    "fp": 1271.0,
+    "fn": 1487.0,
+    "precision": 0.7488142292490119,
+    "recall": 0.7181576952236542,
+    "f1": 0.7331656346749226,
+    "neg_frames": 149.0,
+    "neg_fp_frames": 0.0,
+    "bare_paper_fp_rate": 0.0,
+    "mean_tip_err_px": 2.5023001669128235,
+    "mean_dip_err_px": 3.6220224003041643,
+    "mean_pip_err_px": 6.405625062665767,
+    "mean_mcp_err_px": 9.794852422332669
+  }
+}

@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Circle,
   Cpu,
+  Loader2,
   Maximize2,
   Minimize2,
   Moon,
@@ -15,8 +16,8 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  SwitchCamera,
   Video,
-  Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -35,7 +36,11 @@ export interface PaperCamHudProps {
   status: PaperStatus;
   activeKeys: Record<number, ActiveKeyState>;
   waitingMidis: number[];
+  browserVideoRef: React.RefObject<HTMLVideoElement | null>;
   onClose: () => void;
+  onStartBrowserAi: () => void;
+  onStopBrowserAi: () => void;
+  onFlipCamera: () => void;
   onConnect: (wsUrl: string) => void;
   onDisconnect: () => void;
   onToggleSimulated: (enabled: boolean) => void;
@@ -74,10 +79,6 @@ function quadToPointsAttr(quadNorm: Array<[number, number]>): string {
   return quadNorm.map(([x, y]) => `${(x * 1000).toFixed(1)},${(y * 1000).toFixed(1)}`).join(' ');
 }
 
-/**
- * Compute horizontal polygon width in 0..1000 viewBox units so narrow/distorted quads
- * cleanly suppress labels instead of overlapping adjacent text.
- */
 function quadWidthViewBox(quadNorm: Array<[number, number]>): number {
   const [tl, tr, br, bl] = quadNorm;
   const topW = Math.hypot((tr[0] - tl[0]) * 1000, (tr[1] - tl[1]) * 1000);
@@ -85,11 +86,6 @@ function quadWidthViewBox(quadNorm: Array<[number, number]>): number {
   return (topW + botW) * 0.5;
 }
 
-/**
- * Compute clean label anchor inside a key quad:
- * - Black keys: geometric center
- * - White keys: lower 84% along the quad so labels sit clearly below adjacent black keys
- */
 function quadLabelPoint(key: TrackedKeyPolygon): [number, number] {
   const [tl, tr, br, bl] = key.quadNorm;
   const topMidX = (tl[0] + tr[0]) * 0.5;
@@ -117,7 +113,11 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   status,
   activeKeys,
   waitingMidis,
+  browserVideoRef,
   onClose,
+  onStartBrowserAi,
+  onStopBrowserAi,
+  onFlipCamera,
   onConnect,
   onDisconnect,
   onToggleSimulated,
@@ -126,21 +126,19 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   const [urlInput, setUrlInput] = useState(status.wsUrl);
   const [expanded, setExpanded] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
-  const [webcamOn, setWebcamOn] = useState(false);
-  const [webcamError, setWebcamError] = useState<string | null>(null);
   const [streamAspect, setStreamAspect] = useState<number>(16 / 9);
   const [streamFailed, setStreamFailed] = useState(false);
   const [streamLoaded, setStreamLoaded] = useState(false);
   const [streamNonce, setStreamNonce] = useState(1);
   const [dismissedSavedDir, setDismissedSavedDir] = useState<string | null>(null);
 
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const streamRef = useRef<MediaStream | null>(null);
   const prevConnectedRef = useRef(false);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<number | null>(null);
 
-  const isWsConnected = status.state !== 'DISCONNECTED' && !status.simulated;
+  const isBrowserMode = status.sourceMode === 'browser' || status.engineMode === 'browser';
+  const isBrowserActive = isBrowserMode && (status.state !== 'DISCONNECTED' || Boolean(status.browserLoading));
+  const isWsConnected = !isBrowserMode && status.state !== 'DISCONNECTED' && !status.simulated;
 
   useEffect(() => {
     setUrlInput(status.wsUrl);
@@ -206,70 +204,6 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
     setStreamFailed(true);
   };
 
-  const stopWebcam = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setWebcamOn(false);
-  };
-
-  useEffect(() => {
-    if (!open && webcamOn) {
-      stopWebcam();
-    }
-  }, [open, webcamOn]);
-
-  useEffect(() => {
-    return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
-    };
-  }, []);
-
-  const toggleWebcam = async () => {
-    if (webcamOn) {
-      stopWebcam();
-      setWebcamError(null);
-      return;
-    }
-
-    setWebcamError(null);
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== 'function'
-    ) {
-      setWebcamError('Webcam API unavailable in this browser context.');
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 360 }, facingMode: 'environment' },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setWebcamOn(true);
-      requestAnimationFrame(() => {
-        if (videoRef.current && streamRef.current) {
-          videoRef.current.srcObject = streamRef.current;
-          void videoRef.current.play().catch(() => {
-            // Autoplay blocked silently
-          });
-        }
-      });
-    } catch {
-      setWebcamError('Camera permission denied or no webcam detected.');
-      stopWebcam();
-    }
-  };
-
   const trackedKeys = status.trackedKeys ?? [];
   const { whiteTracked, blackTracked } = useMemo(() => {
     const whites: TrackedKeyPolygon[] = [];
@@ -281,9 +215,9 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
     return { whiteTracked: whites, blackTracked: blacks };
   }, [trackedKeys]);
 
-  if (!open) return null;
-
-  const hasLiveMjpeg = Boolean(status.videoUrl) && !status.simulated && !streamFailed;
+  const hasLiveMjpeg =
+    !isBrowserMode && Boolean(status.videoUrl) && !status.simulated && !streamFailed;
+  const hasLiveVideoFeed = isBrowserActive || hasLiveMjpeg;
   const waitingSet = new Set(waitingMidis);
   const totalKeys = status.totalKeys ?? 25;
   const keysLocked = status.keysLocked ?? trackedKeys.length;
@@ -291,7 +225,6 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
   const bendMaxPx = status.bendMaxPx ?? 0;
   const bendSim: PaperBendSim = status.bendSim ?? 'none';
   const sourceMode = status.sourceMode ?? (status.simulated ? 'sim' : 'camera');
-
   const isRecording = Boolean(status.recording);
   const recDurationSec = status.recordingDurationSec ?? 0;
   const savedDir =
@@ -299,10 +232,23 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
       ? status.lastRecordingDir
       : null;
 
-  const currentAspect = hasLiveMjpeg ? streamAspect : 16 / 9;
+  const currentAspect = hasLiveVideoFeed ? streamAspect : 16 / 9;
   const viewportAspectStyle: React.CSSProperties = {
     aspectRatio: `${currentAspect}`,
   };
+
+  // Keep the browser <video> element mounted invisibly when HUD is collapsed so Browser AI keeps running seamlessly
+  if (!open) {
+    return (
+      <video
+        ref={browserVideoRef}
+        muted
+        playsInline
+        autoPlay
+        className="pointer-events-none fixed -left-[9999px] top-0 h-px w-px opacity-0"
+      />
+    );
+  }
 
   return (
     <section
@@ -407,15 +353,33 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
         </span>
       </div>
 
-      {/* Scrollable Inner Body (protects tight viewports when Controls drawer opens) */}
+      {/* Scrollable Inner Body */}
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {/* Live 16:9 Video / Simulator Viewport + Exact 1:1 25-Key Polygon Overlay */}
+        {/* Live 16:9 Video / Browser AI / Simulator Viewport + Exact 1:1 25-Key Polygon Overlay */}
         <div className="p-2">
           <div
             style={viewportAspectStyle}
             className="relative w-full overflow-hidden rounded-xl border border-white/12 bg-[#060a14]"
           >
-            {/* Layer 1: Live MJPEG stream from Python backend OR optional Browser Webcam */}
+            {/* Layer 1A: Browser AI Live <video> (always mounted so ref is instant; visible when in Browser AI mode) */}
+            <video
+              ref={browserVideoRef}
+              data-browser-ai-video="true"
+              muted
+              playsInline
+              autoPlay
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget;
+                if (v.videoWidth > 0 && v.videoHeight > 0) {
+                  setStreamAspect(v.videoWidth / v.videoHeight);
+                }
+              }}
+              className={`absolute inset-0 h-full w-full object-fill ${
+                isBrowserActive ? 'opacity-100' : 'pointer-events-none opacity-0'
+              } ${status.darkModeBoost ? 'brightness-135 contrast-115' : ''}`}
+            />
+
+            {/* Layer 1B: Optional Python WS MJPEG stream */}
             {hasLiveMjpeg && status.videoUrl ? (
               <img
                 key={streamNonce}
@@ -435,16 +399,17 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                   status.darkModeBoost ? 'brightness-135 contrast-115' : ''
                 }`}
               />
-            ) : webcamOn ? (
-              <video
-                ref={videoRef}
-                muted
-                playsInline
-                className={`absolute inset-0 h-full w-full object-cover opacity-65 ${
-                  status.darkModeBoost ? 'brightness-140 contrast-120' : ''
-                }`}
-              />
             ) : null}
+
+            {/* Browser AI Model / Camera Loading Overlay */}
+            {isBrowserMode && status.browserLoading && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[#060a14]/82 backdrop-blur-xs">
+                <Loader2 className="h-5 w-5 animate-spin text-emerald-300" />
+                <span className="font-mono text-[10px] text-slate-200">
+                  Loading LiteRT AI + Camera…
+                </span>
+              </div>
+            )}
 
             {/* Connecting / Retry Stream Overlay when WS is connected but MJPEG hasn't loaded yet */}
             {isWsConnected && (!hasLiveMjpeg || !streamLoaded) && (
@@ -473,8 +438,8 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               role="img"
               aria-label="Individual 25-key bent-paper polygon overlay"
             >
-              {/* Simulator A4 sheet backdrop & 4 corner fiducials when not streaming real MJPEG */}
-              {!hasLiveMjpeg && (
+              {/* Simulator A4 sheet backdrop & 4 corner fiducials when not streaming live camera */}
+              {!hasLiveVideoFeed && (
                 <g>
                   <rect
                     x={12}
@@ -482,7 +447,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                     width={976}
                     height={976}
                     rx={16}
-                    fill={webcamOn ? 'rgba(6, 10, 20, 0.35)' : 'rgba(13, 20, 38, 0.92)'}
+                    fill="rgba(13, 20, 38, 0.92)"
                     stroke={
                       status.state === 'LOCKED'
                         ? isBent
@@ -553,7 +518,9 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 const [lx, ly] = quadLabelPoint(k);
                 const fontSize = Math.max(11, Math.min(expanded ? 17 : 18, widthVb * 0.44));
 
-                let fill = hasLiveMjpeg ? 'rgba(224, 242, 254, 0.14)' : 'rgba(241, 245, 249, 0.18)';
+                let fill = hasLiveVideoFeed
+                  ? 'rgba(224, 242, 254, 0.14)'
+                  : 'rgba(241, 245, 249, 0.18)';
                 let stroke = 'rgba(125, 211, 252, 0.78)';
                 let strokeWidth = expanded ? 2 : 2.4;
                 let dash: string | undefined;
@@ -616,7 +583,9 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 const [lx, ly] = quadLabelPoint(k);
                 const fontSize = Math.max(10, Math.min(expanded ? 13 : 14, widthVb * 0.46));
 
-                let fill = hasLiveMjpeg ? 'rgba(30, 27, 75, 0.56)' : 'rgba(15, 23, 42, 0.88)';
+                let fill = hasLiveVideoFeed
+                  ? 'rgba(30, 27, 75, 0.56)'
+                  : 'rgba(15, 23, 42, 0.88)';
                 let stroke = 'rgba(167, 139, 250, 0.9)';
                 let strokeWidth = expanded ? 2 : 2.4;
                 let dash: string | undefined;
@@ -786,14 +755,19 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               })}
             </svg>
 
-            {/* Minimal Top-Left Live / Warp Pill inside Video */}
+            {/* Minimal Top-Left Live / Mode / Warp Pill inside Video */}
             <div className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1.5">
-              {hasLiveMjpeg && (
+              {isBrowserActive ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600/90 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-white shadow">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
+                  LIVE · Browser AI
+                </span>
+              ) : hasLiveMjpeg ? (
                 <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/85 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-white shadow">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
                   LIVE · {sourceMode === 'video' ? 'Demo' : 'Live Cam'}
                 </span>
-              )}
+              ) : null}
               {bendSim !== 'none' && (
                 <span className="rounded-full bg-amber-500/85 px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-slate-950 shadow">
                   WARP: {bendSim}
@@ -810,9 +784,9 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
             )}
           </div>
 
-          {webcamError && (
+          {status.browserError && (
             <div className="mt-1.5 rounded-lg bg-amber-500/12 px-2.5 py-1 text-[10px] text-amber-200 ring-1 ring-amber-400/25">
-              {webcamError}
+              {status.browserError}
             </div>
           )}
 
@@ -837,10 +811,10 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
           )}
         </div>
 
-        {/* ONE Compact Bottom Action Bar: Rec + Stop + Controls + Connect/Disconnect */}
+        {/* ONE Compact Bottom Action Bar: Browser AI / Rec + Stop / Controls */}
         <div className="flex items-center justify-between gap-1 border-t border-white/10 bg-[#080d19]/92 px-2 py-1.5 sm:gap-1.5 sm:px-2.5 sm:py-2">
           <div className="flex min-w-0 items-center gap-1 sm:gap-1.5">
-            {isWsConnected ? (
+            {isBrowserActive || isWsConnected ? (
               <>
                 <button
                   type="button"
@@ -854,7 +828,11 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                       ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/55 shadow-[0_0_12px_rgba(244,63,94,0.3)]'
                       : 'bg-rose-500/18 text-rose-200 ring-1 ring-rose-400/45 hover:bg-rose-500/30 hover:text-white'
                   }`}
-                  title="Start recording raw_cam.mp4, overlay_cam.mp4 & events.jsonl"
+                  title={
+                    isBrowserActive
+                      ? 'Record browser camera stream (.webm download)'
+                      : 'Start recording raw_cam.mp4, overlay_cam.mp4 & events.jsonl'
+                  }
                   aria-label="Record camera session"
                 >
                   <Circle
@@ -884,18 +862,32 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={() => onConnect(urlInput)}
-                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-sky-500/20 px-2 py-1 text-[10px] font-semibold text-sky-200 ring-1 ring-sky-400/40 transition hover:bg-sky-500/30 sm:px-2.5 sm:text-[10.5px]"
-                title={`Connect to ${urlInput}`}
+                onClick={onStartBrowserAi}
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-gradient-to-r from-emerald-500/25 to-sky-500/25 px-2.5 py-1 text-[10px] font-semibold text-emerald-100 ring-1 ring-emerald-400/50 shadow-[0_0_12px_rgba(52,211,153,0.18)] transition hover:brightness-125 sm:text-[10.5px]"
+                title="Start 100% client-side LiteRT WASM Browser AI (0 Python required)"
               >
-                <Wifi className="h-3 w-3" />
-                <span>Connect</span>
+                <Camera className="h-3 w-3 text-emerald-300" />
+                <span>Browser AI</span>
               </button>
             )}
           </div>
 
-          {/* Right cluster: Collapsible Controls Drawer Toggle + Disconnect Icon */}
+          {/* Right cluster: Flip Cam (Browser AI) + Controls + Stop/Disconnect Icon */}
           <div className="flex shrink-0 items-center gap-1">
+            {isBrowserActive && (
+              <button
+                type="button"
+                onClick={onFlipCamera}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-sky-300 transition hover:border-sky-400/45 hover:bg-sky-500/15 hover:text-white"
+                title={`Switch camera (currently ${
+                  status.cameraFacing === 'user' ? 'front' : 'rear'
+                })`}
+                aria-label="Flip camera"
+              >
+                <SwitchCamera className="h-3 w-3" />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setControlsOpen((v) => !v)}
@@ -915,7 +907,17 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               )}
             </button>
 
-            {isWsConnected && (
+            {isBrowserActive ? (
+              <button
+                type="button"
+                onClick={onStopBrowserAi}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200"
+                title="Stop Browser AI camera"
+                aria-label="Stop Browser AI camera"
+              >
+                <CameraOff className="h-3 w-3" />
+              </button>
+            ) : isWsConnected ? (
               <button
                 type="button"
                 onClick={onDisconnect}
@@ -925,14 +927,69 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               >
                 <WifiOff className="h-3 w-3" />
               </button>
-            )}
+            ) : null}
           </div>
         </div>
 
-        {/* Collapsible Secondary Dev Controls Drawer (hidden by default for clean filming) */}
+        {/* Collapsible Controls Drawer */}
         {controlsOpen && (
           <div className="space-y-2.5 border-t border-white/10 bg-[#070b15]/96 px-3 py-2.5">
-            {/* Source Switcher when WS Connected */}
+            {/* Vision Mode Quick Actions */}
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => (isBrowserActive ? onStopBrowserAi() : onStartBrowserAi())}
+                className={`flex items-center justify-center gap-1 rounded-lg border px-1.5 py-1.5 text-[10px] font-semibold transition ${
+                  isBrowserActive
+                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+                title="Toggle Browser AI (LiteRT WASM, 0 Python)"
+              >
+                <Camera className="h-3 w-3" />
+                <span>AI</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onToggleSimulated(!status.simulated)}
+                className={`flex items-center justify-center gap-1 rounded-lg border px-1.5 py-1.5 text-[10px] font-semibold transition ${
+                  status.simulated
+                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+                title="Toggle Demo Paper-Cam Simulator"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>Sim</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onSendCommand('reset_keys')}
+                className="flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-1.5 py-1.5 text-[10px] font-semibold text-slate-300 transition hover:bg-white/10 hover:text-white"
+                title="Reset individual key tracker polygons"
+              >
+                <RefreshCw className="h-3 w-3 text-sky-300" />
+                <span>Reset</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onSendCommand('set_dark_boost', !status.darkModeBoost)}
+                className={`flex items-center justify-center gap-1 rounded-lg border px-1.5 py-1.5 text-[10px] font-semibold transition ${
+                  status.darkModeBoost
+                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+                title="Toggle low-light dark-room boost"
+              >
+                <Moon className="h-3 w-3" />
+                <span>Dark</span>
+              </button>
+            </div>
+
+            {/* Source Switcher when Python WS Connected */}
             {isWsConnected && (
               <div className="flex items-center justify-between gap-2">
                 <span className="flex shrink-0 items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -965,122 +1022,75 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 </div>
               </div>
             )}
-            {/* Bend Deformation Test Controls */}
-            <div className="flex items-center justify-between gap-2">
-              <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Bend Test
-              </span>
-              <div className="grid flex-1 grid-cols-4 gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-0.5">
-                {BEND_OPTIONS.map((opt) => {
-                  const active = bendSim === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => onSendCommand('set_bend_sim', opt.id)}
-                      className={`rounded-md py-1 text-[10px] font-semibold transition ${
-                        active
-                          ? opt.id === 'none'
-                            ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/45'
-                            : 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/50'
-                          : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+
+            {/* Bend Deformation Test Controls (Simulator / WS) */}
+            {!isBrowserActive && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Bend Test
+                </span>
+                <div className="grid flex-1 grid-cols-4 gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-0.5">
+                  {BEND_OPTIONS.map((opt) => {
+                    const active = bendSim === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onSendCommand('set_bend_sim', opt.id)}
+                        className={`rounded-md py-1 text-[10px] font-semibold transition ${
+                          active
+                            ? opt.id === 'none'
+                              ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/45'
+                              : 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/50'
+                            : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            )}
 
-            {/* Action Row: Reset / Sim / Browser Cam / Dark Boost */}
-            <div className="grid grid-cols-4 gap-1.5">
-              <button
-                type="button"
-                onClick={() => onSendCommand('reset_keys')}
-                className="flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1.5 text-[10px] font-semibold text-slate-300 transition hover:bg-white/10 hover:text-white"
-                title="Reset individual key tracker polygons"
-              >
-                <RefreshCw className="h-3 w-3 text-sky-300" />
-                <span>Reset</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onToggleSimulated(!status.simulated)}
-                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
-                  status.simulated
-                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
-                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-                }`}
-                title="Toggle Demo Paper-Cam Simulator"
-              >
-                <Sparkles className="h-3 w-3" />
-                <span>Sim</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void toggleWebcam()}
-                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
-                  webcamOn
-                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-                }`}
-                title="Toggle local browser webcam preview"
-              >
-                {webcamOn ? <CameraOff className="h-3 w-3" /> : <Camera className="h-3 w-3" />}
-                <span>Cam</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onSendCommand('set_dark_boost', !status.darkModeBoost)}
-                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition ${
-                  status.darkModeBoost
-                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                    : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
-                }`}
-                title="Toggle low-light dark-room boost"
-              >
-                <Moon className="h-3 w-3" />
-                <span>Dark</span>
-              </button>
-            </div>
-
-            {/* WebSocket URL Input */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (isWsConnected) {
-                  onDisconnect();
-                } else {
-                  onConnect(urlInput);
-                }
-              }}
-              className="flex items-center gap-1.5"
-            >
-              <div className="relative flex-1">
-                <Radio className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="text"
-                  value={urlInput}
-                  onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="ws://localhost:8765"
-                  className="w-full rounded-lg border border-white/10 bg-white/[0.04] py-1.5 pl-7 pr-2 font-mono text-[10px] text-slate-200 placeholder-slate-500 outline-none transition focus:border-sky-400/50"
-                />
+            {/* Optional Python WebSocket Backend Connector */}
+            <div className="space-y-1">
+              <div className="text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+                Python WS (Optional)
               </div>
-              <button
-                type="submit"
-                className={`flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[10.5px] font-semibold transition ${
-                  isWsConnected
-                    ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/40 hover:bg-rose-500/30'
-                    : 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30'
-                }`}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (isWsConnected) {
+                    onDisconnect();
+                  } else {
+                    onConnect(urlInput);
+                  }
+                }}
+                className="flex items-center gap-1.5"
               >
-                {isWsConnected ? 'Unlink' : 'Link'}
-              </button>
-            </form>
+                <div className="relative flex-1">
+                  <Radio className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={urlInput}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    placeholder="ws://localhost:8765"
+                    className="w-full rounded-lg border border-white/10 bg-white/[0.04] py-1.5 pl-7 pr-2 font-mono text-[10px] text-slate-200 placeholder-slate-500 outline-none transition focus:border-sky-400/50"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className={`flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[10.5px] font-semibold transition ${
+                    isWsConnected
+                      ? 'bg-rose-500/20 text-rose-200 ring-1 ring-rose-400/40 hover:bg-rose-500/30'
+                      : 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30'
+                  }`}
+                >
+                  {isWsConnected ? 'Unlink' : 'Link'}
+                </button>
+              </form>
+            </div>
           </div>
         )}
       </div>

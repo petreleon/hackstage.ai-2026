@@ -1,0 +1,189 @@
+{
+  "version": "BentContactShadowNet-v2.2-colab-a100",
+  "architecture": "BentContactShadowNet",
+  "params": 195202,
+  "device": "NVIDIA A100-SXM4-40GB",
+  "tf_device": "/GPU:0",
+  "tf_version": "2.21.0",
+  "trained_at_utc": "2026-12-12T14:59:37Z",
+  "train_wall_seconds": 454.63,
+  "total_wall_seconds": 639.09,
+  "best_epoch": 14,
+  "ema_used": true,
+  "epochs": 40,
+  "dataset_source": "/content/drive/MyDrive/piano_v8/real_train_v80.npz",
+  "live_train_session_source": "/content/hackstage/recordings/session_20261212_163636",
+  "stage_session_source": "/content/hackstage/recordings/session_20261212_145311",
+  "train_sessions": [
+    "session_20261202_1504",
+    "session_20261202_1730",
+    "session_20261202_2013",
+    "session_20261205_2156_v414",
+    "session_20261206_1425_v51",
+    "session_blackkeys",
+    "session_20261212_163636"
+  ],
+  "val_sessions": [
+    "session_20261202_1815",
+    "session_20261212_145311_full_unseen"
+  ],
+  "train_samples": 15844,
+  "train_pos": 4016,
+  "train_neg": 11828,
+  "val_samples_flat": 1020,
+  "val_samples_arch": 1020,
+  "val_samples_stage_blue": 455,
+  "temperature": 0.85,
+  "logit_bias": 0.2,
+  "threshold": 0.5,
+  "channel_names": [
+    "r_norm",
+    "g_norm",
+    "b_norm",
+    "shadow_opacity",
+    "penumbra_sharpness",
+    "contact_core_zoom",
+    "contact_seam_grad",
+    "finger_geom_prior"
+  ],
+  "phys_feature_names": [
+    "core_opacity",
+    "penumbra_sharpness_mean",
+    "gap_luminance",
+    "ring_contrast",
+    "seam_gradient",
+    "is_dark_key_context"
+  ],
+  "crop_shape": [
+    64,
+    64,
+    8
+  ],
+  "phys_dim": 6,
+  "shadow_mask_shape": [
+    16,
+    16,
+    1
+  ],
+  "val_metrics": {
+    "combined_flat_and_arch": {
+      "auroc": 0.9806,
+      "f1": 0.8369,
+      "precision": 0.8506,
+      "recall": 0.8235,
+      "hover_fpr": 0.0362,
+      "accuracy": 0.9358
+    },
+    "flat": {
+      "auroc": 0.979,
+      "f1": 0.8229,
+      "precision": 0.8376,
+      "recall": 0.8088,
+      "hover_fpr": 0.0392,
+      "accuracy": 0.9304
+    },
+    "bent_arch": {
+      "auroc": 0.982,
+      "f1": 0.8507,
+      "precision": 0.8636,
+      "recall": 0.8382,
+      "hover_fpr": 0.0331,
+      "accuracy": 0.9412
+    },
+    "int8_flat": {
+      "auroc": 0.9786,
+      "f1": 0.8241,
+      "precision": 0.8454,
+      "recall": 0.8039,
+      "hover_fpr": 0.0368,
+      "accuracy": 0.9314
+    },
+    "int8_bent_arch": {
+      "auroc": 0.9816,
+      "f1": 0.8485,
+      "precision": 0.875,
+      "recall": 0.8235,
+      "hover_fpr": 0.0294,
+      "accuracy": 0.9412
+    },
+    "stage_blue": {
+      "auroc": 0.9108,
+      "f1": 0.7222,
+      "precision": 0.7761,
+      "recall": 0.6753,
+      "hover_fpr": 0.0997,
+      "accuracy": 0.8242
+    },
+    "stage_blue_int8": {
+      "auroc": 0.9108,
+      "f1": 0.6904,
+      "precision": 0.7638,
+      "recall": 0.6299,
+      "hover_fpr": 0.0997,
+      "accuracy": 0.8088
+    },
+    "white_keys": {
+      "auroc": 0.9697,
+      "f1": 0.7956,
+      "precision": 0.7826,
+      "recall": 0.809,
+      "hover_fpr": 0.0474,
+      "accuracy": 0.9276
+    },
+    "black_keys": {
+      "auroc": 0.9622,
+      "f1": 0.8283,
+      "precision": 0.9441,
+      "recall": 0.7379,
+      "hover_fpr": 0.0367,
+      "accuracy": 0.8603
+    },
+    "shadow_mask_peak_touch": 0.1138,
+    "shadow_mask_peak_hover": 0.0477
+  },
+  "export": {
+    "fp32_bytes": 780336,
+    "int8_bytes": 286112,
+    "int8_quant_mode": "full_int8_float_io",
+    "inputs": [
+      {
+        "name": "serving_default_crop:0",
+        "shape": [
+          1,
+          64,
+          64,
+          8
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      },
+      {
+        "name": "serving_default_phys:0",
+        "shape": [
+          1,
+          6
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "StatefulPartitionedCall_1:0",
+        "shape": [
+          1,
+          1
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      },
+      {
+        "name": "StatefulPartitionedCall_1:1",
+        "shape": [
+          1,
+          16,
+          16,
+          1
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      }
+    ]
+  }
+}
