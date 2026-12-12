@@ -4,6 +4,7 @@ node_modules/
 # Build outputs
 dist/
 web/dist/
+exports/
 
 # Logs
 *.log
