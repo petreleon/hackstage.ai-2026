@@ -122,6 +122,7 @@ _S_RECT_TO_NORM = np.linalg.inv(_S_NORM_TO_RECT)
 
 _SKIN_OPEN_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 _SKIN_DILATE_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+_SKIN_DILATE_K_HALF = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 _BK_OPEN_K = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3))
 _BG_DILATE_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
 
@@ -339,18 +340,22 @@ def _compute_skin_mask_rect(
 ) -> np.ndarray:
     """Compute lighting-invariant skin/hand/sleeve exclusion mask (works under warm & cool-blue light).
 
-    Uses local bright-paper white balancing so mixed stage lighting (e.g. cool-blue LED wash +
-    warm overhead spotlight) normalizes white paper to neutral gray while preserving the true
-    chromaticity contrast of hands, fingers, knuckles, and sleeves.
+    Runs color/WB/Lab/morphology at half resolution (~4x fewer pixels) and upscales via nearest
+    neighbor before rasterizing full-res `hand_boxes_px` polygons.
     """
     h, w = rect_gray.shape[:2]
+    hw, hh = max(16, w // 2), max(16, h // 2)
+    bgr_h = cv2.resize(rect_bgr, (hw, hh), interpolation=cv2.INTER_AREA)
+    gray_h = cv2.resize(rect_gray, (hw, hh), interpolation=cv2.INTER_AREA)
 
-    # 1. Estimate smooth local white-paper BGR field at 1/8 scale from bright (non-ink) pixels
-    sw, sh = max(8, w // 8), max(8, h // 8)
-    bgr_s = cv2.resize(rect_bgr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
-    gray_s = cv2.resize(rect_gray, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    # 1. Estimate smooth local white-paper BGR field at 1/4 half-res (= 1/8 full-res)
+    sw, sh = max(8, hw // 4), max(8, hh // 4)
+    bgr_s = cv2.resize(bgr_h, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    gray_s = cv2.resize(gray_h, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
     # Emphasize high-luminance paper pixels so dark black keys & dark sleeves do not pull paper WB
-    p65 = float(np.percentile(gray_s, 65))
+    gs_flat = gray_s.reshape(-1)
+    k65 = min(gs_flat.size - 1, max(0, int(round(0.65 * (gs_flat.size - 1)))))
+    p65 = float(np.partition(gs_flat, k65)[k65])
     w_paper = np.clip((gray_s - max(55.0, p65 * 0.65)) / max(45.0, p65 * 0.45), 0.04, 1.0).astype(
         np.float32
     )
@@ -361,10 +366,10 @@ def _compute_skin_mask_rect(
 
     p_mean_s = np.mean(p_bgr_s, axis=2, keepdims=True)
     gains_s = np.clip(p_mean_s / np.maximum(p_bgr_s, 28.0), 0.60, 1.65)
-    gains = cv2.resize(gains_s, (w, h), interpolation=cv2.INTER_LINEAR)
-    wb_bgr = np.clip(rect_bgr.astype(np.float32) * gains, 0.0, 255.0).astype(np.uint8)
+    gains_h = cv2.resize(gains_s, (hw, hh), interpolation=cv2.INTER_LINEAR)
+    wb_bgr = np.clip(bgr_h.astype(np.float32) * gains_h, 0.0, 255.0).astype(np.uint8)
 
-    # 2. Paper-relative warm skin cues on locally white-balanced BGR + YCrCb
+    # 2. Paper-relative warm skin cues on locally white-balanced half-res BGR + YCrCb
     b_ch = wb_bgr[:, :, 0].astype(np.int16)
     g_ch = wb_bgr[:, :, 1].astype(np.int16)
     r_ch = wb_bgr[:, :, 2].astype(np.int16)
@@ -381,8 +386,8 @@ def _compute_skin_mask_rect(
     lab_s = cv2.resize(wb_lab, (sw, sh), interpolation=cv2.INTER_AREA)
     a_bg_s = cv2.GaussianBlur(lab_s[:, :, 1] * w_paper, (11, 11), 0) / w_den
     b_bg_s = cv2.GaussianBlur(lab_s[:, :, 2] * w_paper, (11, 11), 0) / w_den
-    a_bg = cv2.resize(a_bg_s, (w, h), interpolation=cv2.INTER_LINEAR)
-    b_bg = cv2.resize(b_bg_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    a_bg = cv2.resize(a_bg_s, (hw, hh), interpolation=cv2.INTER_LINEAR)
+    b_bg = cv2.resize(b_bg_s, (hw, hh), interpolation=cv2.INTER_LINEAR)
 
     da = wb_lab[:, :, 1] - a_bg
     db = wb_lab[:, :, 2] - b_bg
@@ -393,9 +398,10 @@ def _compute_skin_mask_rect(
         | ((cdist >= 18.5) & (L_ch >= 48.0) & (L_ch <= 232.0))
     )
 
-    raw_skin = (warm_wb | ycrcb_skin | lab_hand).astype(np.uint8) * 255
-    clean_skin = cv2.morphologyEx(raw_skin, cv2.MORPH_OPEN, _SKIN_OPEN_K)
-    skin_u8 = cv2.dilate(clean_skin, _SKIN_DILATE_K)
+    raw_skin_h = (warm_wb | ycrcb_skin | lab_hand).astype(np.uint8) * 255
+    clean_skin_h = cv2.morphologyEx(raw_skin_h, cv2.MORPH_OPEN, _SKIN_OPEN_K)
+    skin_u8_h = cv2.dilate(clean_skin_h, _SKIN_DILATE_K_HALF)
+    skin_u8 = cv2.resize(skin_u8_h, (w, h), interpolation=cv2.INTER_NEAREST)
 
     if hand_boxes_px:
         for box in hand_boxes_px:
@@ -572,7 +578,7 @@ class IndividualKeyTracker:
         self,
         *,
         temporal_smoothing: bool = True,
-        deadzone_px: float = 0.65,
+        deadzone_px: float = 0.40,
         bend_max_thresh_px: float = 4.5,
         bend_rms_thresh_px: float = 2.5,
         black_magnetic_ratio: float = 0.08,
@@ -741,70 +747,93 @@ class IndividualKeyTracker:
 
         # Match against the 3-2-3-2 station indices in BOTH 0-deg and 180-deg orientations,
         # while REJECTING regular periodic stripes that also occupy white-only gaps (4, 7, 11)!
-        target_stations = np.array(BLACK_DIVIDER_STATIONS, dtype=np.float64)  # [1,2,3,5,6,8,9,10,12,13]
-        gap_stations = (4.0, 7.0, 11.0)
+        # O(1) integer lookup eliminates inner-loop NumPy argmin dispatch (~15x faster!).
+        target_st = BLACK_DIVIDER_STATIONS  # (1, 2, 3, 5, 6, 8, 9, 10, 12, 13)
+        target_set = frozenset(target_st)
+        gap_set = frozenset((4, 7, 11))
+        st_pairs = [
+            (float(target_st[ti]), float(target_st[tk] - target_st[ti]))
+            for ti in range(len(target_st) - 1)
+            for tk in range(ti + 1, len(target_st))
+            if (target_st[tk] - target_st[ti]) >= 5
+        ]
         best_score = -1.0
         best_pairs: List[Tuple[int, np.ndarray, np.ndarray]] = []
 
         for flip in (False, True):
             if not flip:
-                xs = np.array([p[0] for p in projs], dtype=np.float64)
+                xs_list = [float(p[0]) for p in projs]
                 ordered = projs
             else:
-                xs = np.array([-p[0] for p in reversed(projs)], dtype=np.float64)
                 ordered = list(reversed(projs))
+                xs_list = [float(-p[0]) for p in ordered]
 
-            n_b = len(xs)
+            n_b = len(xs_list)
             med_bw = float(np.median([p[3] for p in ordered]))
             est_ww_min = med_bw / BLACK_TO_WHITE_W_RATIO * 0.72
             est_ww_max = med_bw / BLACK_TO_WHITE_W_RATIO * 1.48
+            min_dx = est_ww_min * 4.5
 
             for i in range(n_b - 1):
+                xi = xs_list[i]
                 for k in range(i + 1, n_b):
-                    dx_px = xs[k] - xs[i]
-                    if dx_px < est_ww_min * 4.5:
+                    dx_px = xs_list[k] - xi
+                    if dx_px < min_dx:
                         continue
-                    for ti in range(len(target_stations) - 1):
-                        for tk in range(ti + 1, len(target_stations)):
-                            ds = target_stations[tk] - target_stations[ti]
-                            if ds < 5.0:
+                    for ti_st, ds in st_pairs:
+                        ww = dx_px / ds
+                        if ww < est_ww_min or ww > est_ww_max:
+                            continue
+                        x0 = xi - ti_st * ww
+                        inv_ww = 1.0 / ww
+                        used_mask = 0
+                        m_count = 0
+                        m_min = 99
+                        m_max = -1
+                        n_left_g = 0
+                        n_right_g = 0
+                        err_sum = 0.0
+                        gap_hit = False
+                        matched_idx: List[Tuple[int, int]] = []
+                        for bi in range(n_b):
+                            s_est = (xs_list[bi] - x0) * inv_ww
+                            if s_est < 0.5 or s_est > 13.5:
                                 continue
-                            ww = dx_px / ds
-                            if not (est_ww_min <= ww <= est_ww_max):
-                                continue
-                            x0 = xs[i] - target_stations[ti] * ww
-                            used_t: Set[int] = set()
-                            matched: List[Tuple[int, np.ndarray, np.ndarray]] = []
-                            err_sum = 0.0
-                            gap_violations = 0
-                            for bi in range(n_b):
-                                s_est = (xs[bi] - x0) / ww
-                                if any(abs(s_est - g) <= 0.28 for g in gap_stations):
-                                    gap_violations += 1
-                                t_idx = int(np.argmin(np.abs(target_stations - s_est)))
-                                err = abs(target_stations[t_idx] - s_est)
-                                if err <= 0.22 and t_idx not in used_t:
-                                    used_t.add(t_idx)
-                                    ea, eb = ordered[bi][1], ordered[bi][2]
-                                    if flip:
-                                        ea, eb = eb, ea
-                                    matched.append((int(target_stations[t_idx]), ea, eb))
+                            s_int = int(s_est + 0.5)
+                            err = abs(s_est - s_int)
+                            if s_int in gap_set and err <= 0.28:
+                                gap_hit = True
+                                break
+                            if err <= 0.22 and s_int in target_set:
+                                bit = 1 << s_int
+                                if not (used_mask & bit):
+                                    used_mask |= bit
+                                    m_count += 1
+                                    if s_int < m_min:
+                                        m_min = s_int
+                                    if s_int > m_max:
+                                        m_max = s_int
+                                    if s_int <= 6:
+                                        n_left_g += 1
+                                    elif s_int >= 8:
+                                        n_right_g += 1
                                     err_sum += err
-                            if len(matched) < 6 or gap_violations > 0:
-                                continue
-                            span = max(m[0] for m in matched) - min(m[0] for m in matched)
-                            mean_err = err_sum / len(matched)
-                            if span < 7 or mean_err > 0.16:
-                                continue
-                            # Require matches across at least 2 distinct 3-2-3-2 groups
-                            n_left_g = sum(1 for m in matched if m[0] <= 6)
-                            n_right_g = sum(1 for m in matched if m[0] >= 8)
-                            if n_left_g < 2 or n_right_g < 2:
-                                continue
-                            score = len(matched) * 3.0 + 0.25 * span - 3.5 * mean_err
-                            if score > best_score:
-                                best_score = score
-                                best_pairs = matched
+                                    matched_idx.append((s_int, bi))
+                        if gap_hit or m_count < 6:
+                            continue
+                        span = m_max - m_min
+                        if span < 7 or n_left_g < 2 or n_right_g < 2:
+                            continue
+                        mean_err = err_sum / m_count
+                        if mean_err > 0.16:
+                            continue
+                        score = m_count * 3.0 + 0.25 * span - 3.5 * mean_err
+                        if score > best_score:
+                            best_score = score
+                            if flip:
+                                best_pairs = [(st, ordered[bi][2], ordered[bi][1]) for st, bi in matched_idx]
+                            else:
+                                best_pairs = [(st, ordered[bi][1], ordered[bi][2]) for st, bi in matched_idx]
 
         if len(best_pairs) < 6:
             return None
@@ -1123,7 +1152,9 @@ class IndividualKeyTracker:
             return None, 0.0, True
 
         dark_vals = roi_dark[valid]
-        p95 = float(np.percentile(dark_vals, 95))
+        dv = dark_vals[::2] if dark_vals.size > 256 else dark_vals
+        k95 = min(dv.size - 1, max(0, int(round(0.95 * (dv.size - 1)))))
+        p95 = float(np.partition(dv, k95)[k95])
         if p95 < 0.24:
             return None, 0.0, False
 
@@ -1830,14 +1861,14 @@ class IndividualKeyTracker:
             if self.temporal_smoothing and midi in self._prev_quads_px:
                 prev_q = self._prev_quads_px[midi]
                 max_disp = float(np.linalg.norm(q_est - prev_q, axis=1).max())
-                if max_disp > 85.0:
-                    # Huge camera cut/reset -> snap immediately
+                if max_disp > 45.0:
+                    # Rapid handheld camera pan/cut -> snap immediately
                     q_smooth = q_est
                 elif max_disp < self.deadzone_px:
-                    q_smooth = 0.90 * prev_q + 0.10 * q_est
+                    q_smooth = 0.75 * prev_q + 0.25 * q_est
                 else:
-                    t = min(1.0, (max_disp - self.deadzone_px) / 5.5)
-                    alpha = 0.38 + 0.50 * t  # 0.38 .. 0.88
+                    t = min(1.0, (max_disp - self.deadzone_px) / 3.2)
+                    alpha = 0.58 + 0.37 * t  # 0.58 .. 0.95
                     q_smooth = (1.0 - alpha) * prev_q + alpha * q_est
             else:
                 q_smooth = q_est

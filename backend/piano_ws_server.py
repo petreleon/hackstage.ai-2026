@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 from pathlib import Path
@@ -59,7 +60,7 @@ _FINGER_TIP_DIP_IDX: Dict[int, Tuple[int, int]] = {
 
 
 def _open_webcam(index: int = 0) -> Optional[cv2.VideoCapture]:
-    """Open live webcam at 1280x720 MJPG 30 FPS (AVFoundation on macOS)."""
+    """Open live webcam at 1280x720 MJPG requesting 60 FPS (AVFoundation on macOS)."""
     cap: Optional[cv2.VideoCapture] = None
     if sys.platform == "darwin":
         cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
@@ -75,7 +76,7 @@ def _open_webcam(index: int = 0) -> Optional[cv2.VideoCapture]:
         (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),
         (cv2.CAP_PROP_FRAME_WIDTH, 1280),
         (cv2.CAP_PROP_FRAME_HEIGHT, 720),
-        (cv2.CAP_PROP_FPS, 30),
+        (cv2.CAP_PROP_FPS, 60),
     ):
         try:
             cap.set(prop, val)
@@ -437,10 +438,16 @@ def _render_recording_overlay(
 
 
 class _SessionRecorder:
-    """Thread-safe dual-MP4 (raw_cam + overlay_cam) and events.jsonl session recorder."""
+    """Thread-safe non-blocking dual-MP4 (raw_cam + overlay_cam) and events.jsonl recorder.
 
-    def __init__(self, *, repo_root: Path) -> None:
+    Offloads `_render_recording_overlay`, both `cv2.VideoWriter.write` calls, and JSONL
+    serialization onto a dedicated background thread backed by a bounded queue so the
+    live CV loop never stalls during recording.
+    """
+
+    def __init__(self, *, repo_root: Path, queue_size: int = 12) -> None:
         self._repo_root = repo_root.resolve()
+        self._queue_size = max(4, int(queue_size))
         self._lock = threading.Lock()
         self._active: bool = False
         self._session_dir: Optional[Path] = None
@@ -449,10 +456,8 @@ class _SessionRecorder:
         self._started_at: float = 0.0
         self._frame_count: int = 0
         self._fps: float = 20.0
-        self._frame_size: Optional[Tuple[int, int]] = None
-        self._raw_writer: Optional[cv2.VideoWriter] = None
-        self._overlay_writer: Optional[cv2.VideoWriter] = None
-        self._events_fh: Optional[Any] = None
+        self._queue: Optional["queue.Queue[Optional[Dict[str, Any]]]"] = None
+        self._writer_thread: Optional[threading.Thread] = None
 
     @property
     def is_active(self) -> bool:
@@ -466,7 +471,13 @@ class _SessionRecorder:
         except ValueError:
             return str(resolved)
 
-    def start(self, recordings_dir: Path, measured_fps: float) -> str:
+    def start(
+        self,
+        recordings_dir: Path,
+        measured_fps: float,
+        *,
+        key_tracker: Any = None,
+    ) -> str:
         with self._lock:
             if self._active and self._session_rel is not None:
                 return self._session_rel
@@ -486,101 +497,198 @@ class _SessionRecorder:
             events_path = session_dir / "events.jsonl"
             events_fh = events_path.open("w", encoding="utf-8", buffering=1)
 
+            q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=self._queue_size)
             self._session_dir = session_dir
             self._session_rel = self._to_relative_label(session_dir)
             self._started_at = time.monotonic()
             self._frame_count = 0
             self._fps = fps
-            self._frame_size = None
-            self._raw_writer = None
-            self._overlay_writer = None
-            self._events_fh = events_fh
+            self._queue = q
             self._active = True
+
+            worker = threading.Thread(
+                target=self._writer_loop,
+                args=(q, session_dir, fps, events_fh, key_tracker),
+                name="session-recorder-writer",
+                daemon=True,
+            )
+            self._writer_thread = worker
+            worker.start()
             return self._session_rel
 
     def write_frame(
         self,
         raw_bgr: np.ndarray,
-        overlay_bgr: np.ndarray,
+        keys_res: Any,
+        active_midis: Set[int],
+        recording_fingers: Sequence[Dict[str, Any]],
+        *,
+        ui_state: str,
+        fps: int,
+        shadow_model_loaded: bool,
+        shadow_latency_ms: float,
         event_record: Dict[str, Any],
     ) -> None:
         with self._lock:
-            if not self._active or self._session_dir is None:
+            if not self._active or self._queue is None:
                 return
+            q = self._queue
+            elapsed = round(max(0.0, time.monotonic() - self._started_at), 4)
 
-            h, w = raw_bgr.shape[:2]
-            if self._frame_size is None:
-                self._frame_size = (w, h)
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                raw_path = self._session_dir / "raw_cam.mp4"
-                ovl_path = self._session_dir / "overlay_cam.mp4"
-                self._raw_writer = cv2.VideoWriter(str(raw_path), fourcc, self._fps, (w, h))
-                self._overlay_writer = cv2.VideoWriter(str(ovl_path), fourcc, self._fps, (w, h))
+        item: Dict[str, Any] = {
+            "raw_bgr": raw_bgr.copy(),
+            "keys_res": keys_res,
+            "active_midis": set(active_midis),
+            "recording_fingers": list(recording_fingers),
+            "ui_state": ui_state,
+            "fps": int(fps),
+            "shadow_model_loaded": bool(shadow_model_loaded),
+            "shadow_latency_ms": float(shadow_latency_ms),
+            "event_record": dict(event_record),
+            "t_s": elapsed,
+        }
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            # Drop oldest queued frame so the live CV loop never stalls
+            try:
+                old = q.get_nowait()
+                if old is None:
+                    # Preserve shutdown sentinel if stop() raced with enqueue
+                    q.put_nowait(None)
+                    return
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(item)
+            except queue.Full:
+                pass
 
-            tw, th = self._frame_size
-            raw_out = (
-                raw_bgr
-                if (raw_bgr.shape[1] == tw and raw_bgr.shape[0] == th)
-                else cv2.resize(raw_bgr, (tw, th), interpolation=cv2.INTER_AREA)
-            )
-            ovl_out = (
-                overlay_bgr
-                if (overlay_bgr.shape[1] == tw and overlay_bgr.shape[0] == th)
-                else cv2.resize(overlay_bgr, (tw, th), interpolation=cv2.INTER_AREA)
-            )
+    def _writer_loop(
+        self,
+        q: "queue.Queue[Optional[Dict[str, Any]]]",
+        session_dir: Path,
+        fps: float,
+        events_fh: Any,
+        key_tracker: Any,
+    ) -> None:
+        frame_size: Optional[Tuple[int, int]] = None
+        raw_writer: Optional[cv2.VideoWriter] = None
+        overlay_writer: Optional[cv2.VideoWriter] = None
+        frame_idx = 0
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    break
 
-            if self._raw_writer is not None and self._raw_writer.isOpened():
-                self._raw_writer.write(raw_out)
-            if self._overlay_writer is not None and self._overlay_writer.isOpened():
-                self._overlay_writer.write(ovl_out)
-
-            if self._events_fh is not None:
-                elapsed = round(max(0.0, time.monotonic() - self._started_at), 4)
-                line_obj = {
-                    "frame": self._frame_count,
-                    "t_s": elapsed,
-                    **event_record,
-                }
-                self._events_fh.write(
-                    json.dumps(line_obj, separators=(",", ":"), ensure_ascii=False) + "\n"
+                raw_bgr: np.ndarray = item["raw_bgr"]
+                overlay_bgr = _render_recording_overlay(
+                    raw_bgr,
+                    key_tracker,
+                    item["keys_res"],
+                    item["active_midis"],
+                    item["recording_fingers"],
+                    ui_state=item["ui_state"],
+                    fps=item["fps"],
+                    shadow_model_loaded=item["shadow_model_loaded"],
+                    shadow_latency_ms=item["shadow_latency_ms"],
                 )
 
-            self._frame_count += 1
+                h, w = raw_bgr.shape[:2]
+                if frame_size is None:
+                    frame_size = (w, h)
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    raw_writer = cv2.VideoWriter(
+                        str(session_dir / "raw_cam.mp4"), fourcc, fps, (w, h)
+                    )
+                    overlay_writer = cv2.VideoWriter(
+                        str(session_dir / "overlay_cam.mp4"), fourcc, fps, (w, h)
+                    )
+
+                tw, th = frame_size
+                raw_out = (
+                    raw_bgr
+                    if (raw_bgr.shape[1] == tw and raw_bgr.shape[0] == th)
+                    else cv2.resize(raw_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+                )
+                ovl_out = (
+                    overlay_bgr
+                    if (overlay_bgr.shape[1] == tw and overlay_bgr.shape[0] == th)
+                    else cv2.resize(overlay_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+                )
+
+                if raw_writer is not None and raw_writer.isOpened():
+                    raw_writer.write(raw_out)
+                if overlay_writer is not None and overlay_writer.isOpened():
+                    overlay_writer.write(ovl_out)
+
+                line_obj = {
+                    "frame": frame_idx,
+                    "t_s": item["t_s"],
+                    **item["event_record"],
+                }
+                events_fh.write(
+                    json.dumps(line_obj, separators=(",", ":"), ensure_ascii=False) + "\n"
+                )
+                frame_idx += 1
+                with self._lock:
+                    self._frame_count = frame_idx
+        except Exception as exc:
+            print(f"[piano_ws_server] Recorder writer error: {exc}")
+        finally:
+            if raw_writer is not None:
+                try:
+                    raw_writer.release()
+                except Exception:
+                    pass
+            if overlay_writer is not None:
+                try:
+                    overlay_writer.release()
+                except Exception:
+                    pass
+            if events_fh is not None:
+                try:
+                    events_fh.flush()
+                    events_fh.close()
+                except Exception:
+                    pass
 
     def stop(self) -> Optional[str]:
         with self._lock:
             if not self._active:
                 return self._last_session_rel
-
             finished_rel = self._session_rel
-            frames_written = self._frame_count
-            if self._raw_writer is not None:
-                try:
-                    self._raw_writer.release()
-                except Exception:
-                    pass
-                self._raw_writer = None
-            if self._overlay_writer is not None:
-                try:
-                    self._overlay_writer.release()
-                except Exception:
-                    pass
-                self._overlay_writer = None
-            if self._events_fh is not None:
-                try:
-                    self._events_fh.flush()
-                    self._events_fh.close()
-                except Exception:
-                    pass
-                self._events_fh = None
-
+            q = self._queue
+            worker = self._writer_thread
             self._active = False
+            self._queue = None
+            self._writer_thread = None
+
+        if q is not None:
+            # Wait briefly so queued frames flush cleanly ahead of the sentinel
+            try:
+                q.put(None, timeout=2.0)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=10.0)
+
+        with self._lock:
+            frames_written = self._frame_count
             self._last_session_rel = finished_rel
             self._session_dir = None
             self._session_rel = None
             self._started_at = 0.0
             self._frame_count = 0
-            self._frame_size = None
             print(
                 f"[piano_ws_server] Saved recording {finished_rel} ({frames_written} frames)"
             )
@@ -627,10 +735,11 @@ class PianoVisionPipeline:
         shadow_model_path: Optional[Path] = None,
         shadow_int8: bool = False,
         recordings_dir: Path = DEFAULT_RECORDINGS_DIR,
+        localize_width: int = 960,
         public_host: str = "localhost",
         http_port: int = 8766,
         jpeg_quality: int = 75,
-        status_hz: float = 18.0,
+        status_hz: float = 30.0,
     ) -> None:
         self.transport = transport
         self.hacka2_dir = hacka2_dir.resolve()
@@ -647,13 +756,16 @@ class PianoVisionPipeline:
         self.shadow_model_path = shadow_model_path.resolve() if shadow_model_path is not None else None
         self.shadow_int8 = bool(shadow_int8)
         self.recordings_dir = recordings_dir.resolve()
+        self.localize_width = max(0, int(localize_width))
         self.video_url = f"http://{public_host}:{int(http_port)}/video"
         self.jpeg_quality = max(40, min(95, int(jpeg_quality)))
-        self.status_interval = 1.0 / max(5.0, min(30.0, float(status_hz)))
+        self.status_interval = 1.0 / max(5.0, min(60.0, float(status_hz)))
+        self._status_hz_effective = round(1.0 / self.status_interval, 1)
 
         self._stop_event = threading.Event()
         self._cmd_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
+        self._ikt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ikt-worker")
 
         # Runtime mutable settings (modified only inside worker thread via _cmd_queue)
         self._dark_mode_boost = False
@@ -686,6 +798,7 @@ class PianoVisionPipeline:
         self._last_keys_res: Any = None
         self._last_hand_boxes: List[Tuple[int, int, int, int]] = []
         self._last_keys_locked: int = 0
+        self._last_status_msg: Optional[Dict[str, Any]] = None
 
         # Note-on/note-off & contact hysteresis tracking across frames (keyed by integer fingerId)
         self._finger_active_midi: Dict[int, int] = {}
@@ -711,6 +824,8 @@ class PianoVisionPipeline:
             "calibrated": False,
             "darkModeBoost": False,
             "contactMode": self.contact_mode,
+            "statusHz": self._status_hz_effective,
+            "localizeWidth": self.localize_width,
             "shadowModel": None,
             "shadowModelLoaded": False,
             "shadowLatencyMs": 0.0,
@@ -744,6 +859,10 @@ class PianoVisionPipeline:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
         self._recorder.stop()
+        try:
+            self._ikt_executor.shutdown(wait=True)
+        except Exception:
+            pass
         self._release_capture()
         if self._engine is not None:
             try:
@@ -970,7 +1089,11 @@ class PianoVisionPipeline:
 
             elif action == "start_recording":
                 fps_est = float(self._current_fps) if self._current_fps > 0 else 20.0
-                rel_dir = self._recorder.start(self.recordings_dir, fps_est)
+                rel_dir = self._recorder.start(
+                    self.recordings_dir,
+                    fps_est,
+                    key_tracker=self._key_tracker,
+                )
                 print(f"[piano_ws_server] command: start_recording -> {rel_dir} ({fps_est:.1f} FPS)")
                 rec_tel = self._recorder.telemetry()
                 with self._health_lock:
@@ -1087,6 +1210,131 @@ class PianoVisionPipeline:
         if ok:
             self.transport.set_jpeg_frame_threadsafe(enc.tobytes())
 
+    def _run_scaled_page_tracker(
+        self,
+        page_tracker: Any,
+        work_frame: np.ndarray,
+        *,
+        use_fast_quality: bool,
+        with_quality: bool,
+    ) -> Tuple[Any, Any, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+        """Run PageTracker on a downscaled copy when localize_width < w_img, returning fresh full-res geometry."""
+        h_img, w_img = work_frame.shape[:2]
+        quality = None
+        if with_quality:
+            if use_fast_quality and self._fast_quality_fn is not None:
+                quality = self._fast_quality_fn(work_frame)
+            elif self._analyze_quality_fn is not None:
+                quality = self._analyze_quality_fn(work_frame)
+
+        if self.localize_width > 0 and w_img > self.localize_width:
+            pw = int(self.localize_width)
+            ph = max(1, int(round(h_img * float(pw) / float(w_img))))
+            page_frame = cv2.resize(work_frame, (pw, ph), interpolation=cv2.INTER_AREA)
+            if with_quality:
+                if use_fast_quality and self._fast_quality_fn is not None:
+                    page_quality = self._fast_quality_fn(page_frame)
+                elif self._analyze_quality_fn is not None:
+                    page_quality = self._analyze_quality_fn(page_frame)
+                else:
+                    page_quality = None
+                page = page_tracker.update(page_frame, quality=page_quality, stateless=False)
+            else:
+                page = page_tracker.update(page_frame)
+
+            sx = float(w_img) / float(pw)
+            sy = float(h_img) / float(ph)
+            S_up = np.diag([sx, sy, 1.0])
+            S_down = np.diag([1.0 / sx, 1.0 / sy, 1.0])
+
+            raw_corners = getattr(page, "corners_px", None)
+            page_corners_px = (
+                raw_corners.astype(np.float32) * np.array([sx, sy], dtype=np.float32)
+                if raw_corners is not None
+                else None
+            )
+            raw_h_n2c = getattr(page, "H_norm_to_cam", None)
+            H_norm_to_px = (
+                S_up @ np.asarray(raw_h_n2c, dtype=np.float64)
+                if raw_h_n2c is not None
+                else None
+            )
+            raw_h_c2n = getattr(page, "H_cam_to_norm", None)
+            H_cam_to_norm = (
+                np.asarray(raw_h_c2n, dtype=np.float64) @ S_down
+                if raw_h_c2n is not None
+                else None
+            )
+            return page, quality, page_corners_px, H_norm_to_px, H_cam_to_norm
+
+        if with_quality:
+            page = page_tracker.update(work_frame, quality=quality, stateless=False)
+        else:
+            page = page_tracker.update(work_frame)
+
+        raw_corners = getattr(page, "corners_px", None)
+        page_corners_px = raw_corners.copy() if raw_corners is not None else None
+        raw_h_n2c = getattr(page, "H_norm_to_cam", None)
+        H_norm_to_px = np.asarray(raw_h_n2c, dtype=np.float64).copy() if raw_h_n2c is not None else None
+        raw_h_c2n = getattr(page, "H_cam_to_norm", None)
+        H_cam_to_norm = np.asarray(raw_h_c2n, dtype=np.float64).copy() if raw_h_c2n is not None else None
+        return page, quality, page_corners_px, H_norm_to_px, H_cam_to_norm
+
+    def _broadcast_idle_telemetry(self) -> None:
+        """Immediately push fresh recording/control telemetry while camera frame is temporarily paused."""
+        rec_tel = self._recorder.telemetry()
+        with self._health_lock:
+            self._health.update(rec_tel)
+            self._health["darkModeBoost"] = self._dark_mode_boost
+            self._health["bendSim"] = self.bend_sim
+            self._health["sourceMode"] = self._source_mode
+            self._health["statusHz"] = self._status_hz_effective
+            self._health["localizeWidth"] = self.localize_width
+            snap = dict(self._health)
+        self.transport.update_health(snap)
+
+        if self._last_status_msg is not None:
+            status_msg = dict(self._last_status_msg)
+            status_msg.update(rec_tel)
+            status_msg["darkModeBoost"] = self._dark_mode_boost
+            status_msg["bendSim"] = self.bend_sim
+            status_msg["sourceMode"] = self._source_mode
+            status_msg["statusHz"] = self._status_hz_effective
+            status_msg["localizeWidth"] = self.localize_width
+        else:
+            status_msg = {
+                "type": "status",
+                "state": snap.get("state", "SEARCHING"),
+                "rawPageStatus": snap.get("rawPageStatus", "SEARCHING"),
+                "fps": int(snap.get("fps", 0)),
+                "dotsVisible": int(snap.get("dotsVisible", 0)),
+                "keysLocked": int(snap.get("keysLocked", 0)),
+                "totalKeys": int(snap.get("totalKeys", 25)),
+                "bendRmsPx": float(snap.get("bendRmsPx", 0.0)),
+                "bendMaxPx": float(snap.get("bendMaxPx", 0.0)),
+                "isBent": bool(snap.get("isBent", False)),
+                "calibrated": bool(snap.get("calibrated", False)),
+                "darkModeBoost": self._dark_mode_boost,
+                "videoUrl": self.video_url,
+                "sourceMode": self._source_mode,
+                "bendSim": self.bend_sim,
+                "statusHz": self._status_hz_effective,
+                "localizeWidth": self.localize_width,
+                "shadowModel": self._shadow_model_name,
+                "shadowModelLoaded": self._shadow_model_loaded,
+                "shadowLatencyMs": round(float(self._shadow_latency_ms), 2),
+                **rec_tel,
+                "activeFingers": [],
+                "keys": [],
+            }
+        self._last_status_msg = status_msg
+        self.transport.broadcast_json_threadsafe(
+            status_msg,
+            droppable=True,
+            cache_as_status=True,
+        )
+        self._last_status_sent_t = time.monotonic()
+
     def _run_loop(self) -> None:
         self._open_source(self._source_mode)
         last_placeholder_t = 0.0
@@ -1112,8 +1360,20 @@ class PianoVisionPipeline:
                             pending_force_status = False
                         time.sleep(0.05)
                     else:
+                        if pending_force_status:
+                            self._broadcast_idle_telemetry()
+                            pending_force_status = False
                         time.sleep(0.004)
                     continue
+
+                # Cap oversized live camera feeds (e.g. 1080p/4K Continuity Camera) to 1280px wide
+                if self._source_mode == "camera" and frame.shape[1] > 1280:
+                    ch, cw = frame.shape[:2]
+                    frame = cv2.resize(
+                        frame,
+                        (1280, max(1, int(round(ch * 1280.0 / float(cw))))),
+                        interpolation=cv2.INTER_AREA,
+                    )
 
                 force_status = pending_force_status
                 pending_force_status = False
@@ -1142,8 +1402,8 @@ class PianoVisionPipeline:
 
                 h_img, w_img = work_frame.shape[:2]
 
-                # 2. Run HACKA_2 PageTracker on unmodified work_frame, then paper-anchored WB
-                # for HandPianoTracker / SheetFingerNet & BentContactShadowDetector!
+                # 2. Run scaled HACKA_2 PageTracker on unmodified work_frame, then paper-anchored WB
+                # and overlapped IndividualKeyTracker + HandPianoTracker!
                 skeletons: List[Any] = []
                 fingers: List[Any] = []
                 calibrated = False
@@ -1151,22 +1411,27 @@ class PianoVisionPipeline:
                 proc_frame = work_frame
 
                 if self._engine is not None:
-                    if (
-                        self._fast_quality_fn is not None
-                        and self._engine.hand_tracker.hand_backend in ("sheet", "sheet_v8", "hybrid")
-                    ):
-                        quality = self._fast_quality_fn(work_frame)
-                    elif self._analyze_quality_fn is not None:
-                        quality = self._analyze_quality_fn(work_frame)
-                    else:
-                        quality = None
-
-                    page = self._engine.page_tracker.update(work_frame, quality=quality, stateless=False)
+                    use_fast_q = self._engine.hand_tracker.hand_backend in (
+                        "sheet",
+                        "sheet_v8",
+                        "hybrid",
+                    )
+                    (
+                        page,
+                        quality,
+                        page_corners_px,
+                        H_norm_to_px,
+                        H_cam_to_norm,
+                    ) = self._run_scaled_page_tracker(
+                        self._engine.page_tracker,
+                        work_frame,
+                        use_fast_quality=use_fast_q,
+                        with_quality=True,
+                    )
                     raw_page_status = str(getattr(page, "status", "SEARCHING"))
-                    has_h = bool(page.has_homography) and (page.H_cam_to_norm is not None)
-                    H_norm_to_px = getattr(page, "H_norm_to_cam", None)
+                    has_h = bool(page.has_homography) and (H_cam_to_norm is not None)
 
-                    # Paper-anchored White Balance using locked white keys or sheet homography
+                    # Paper-anchored White Balance using locked white keys or full-res homography
                     # (keeps work_frame natural/original for PageTracker, MJPEG display, and raw_cam.mp4!)
                     paper_bgr_cur = _estimate_paper_bgr(
                         work_frame,
@@ -1199,32 +1464,43 @@ class PianoVisionPipeline:
                     )
 
                     if should_run_hands:
-                        eff_page_status = "3/4" if raw_page_status in ("2/4", "HOLD") else raw_page_status
-                        skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
-                            proc_frame,
-                            page.corners_px,
-                            page.H_cam_to_norm,
-                            quality=hand_quality,
-                            now=now_t,
-                            stateless=False,
-                            page_status=eff_page_status,
+                        # Overlap IndividualKeyTracker.update (CPU OpenCV) with HandPianoTracker.update
+                        ikt_fut = self._ikt_executor.submit(
+                            self._key_tracker.update,
+                            work_frame,
+                            H_norm_to_px,
+                            list(self._last_hand_boxes),
                         )
-                        if self._engine.calibration_session.is_active:
-                            cal_status = self._engine.calibration_session.step(
-                                fingers, page.H_cam_to_norm, now=now_t
+                        try:
+                            eff_page_status = (
+                                "3/4" if raw_page_status in ("2/4", "HOLD") else raw_page_status
                             )
-                        else:
-                            cal_status = self._engine.calibration_session.status()
-                        hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
-                        keys_res = self._key_tracker.update(work_frame, H_norm_to_px, hand_boxes)
+                            skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
+                                proc_frame,
+                                page_corners_px,
+                                H_cam_to_norm,
+                                quality=hand_quality,
+                                now=now_t,
+                                stateless=False,
+                                page_status=eff_page_status,
+                            )
+                            if self._engine.calibration_session.is_active:
+                                cal_status = self._engine.calibration_session.step(
+                                    fingers, H_cam_to_norm, now=now_t
+                                )
+                            else:
+                                cal_status = self._engine.calibration_session.status()
+                            hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
+                        finally:
+                            keys_res = ikt_fut.result()
                     else:
                         keys_res = self._key_tracker.update(work_frame, H_norm_to_px, [])
                         # Second-chance 2/4 or HOLD recovery if IndividualKeyTracker just locked >= 16 keys
                         if raw_page_status in ("2/4", "HOLD") and has_h and keys_res.keys_locked >= 16:
                             skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
                                 proc_frame,
-                                page.corners_px,
-                                page.H_cam_to_norm,
+                                page_corners_px,
+                                H_cam_to_norm,
                                 quality=hand_quality,
                                 now=now_t,
                                 stateless=False,
@@ -1243,10 +1519,20 @@ class PianoVisionPipeline:
                     else:
                         calibrated = bool(page.has_homography)
                 else:
-                    page = self._page_tracker.update(work_frame)
+                    (
+                        page,
+                        _quality,
+                        _page_corners_px,
+                        H_norm_to_px,
+                        _H_cam_to_norm,
+                    ) = self._run_scaled_page_tracker(
+                        self._page_tracker,
+                        work_frame,
+                        use_fast_quality=False,
+                        with_quality=False,
+                    )
                     raw_page_status = str(getattr(page, "status", "SEARCHING"))
                     calibrated = bool(page.has_homography)
-                    H_norm_to_px = getattr(page, "H_norm_to_cam", None)
                     keys_res = self._key_tracker.update(work_frame, H_norm_to_px, [])
 
                 self._last_keys_res = keys_res
@@ -1439,12 +1725,10 @@ class PianoVisionPipeline:
                 total_keys = int(keys_res.total_keys)
                 shadow_lat = round(float(self._shadow_latency_ms), 2)
 
-                # 6. Write dual-stream MP4 + events.jsonl if recording is active
-                overlay_for_rec: Optional[np.ndarray] = None
+                # 6. Enqueue non-blocking dual-stream MP4 + events.jsonl write if recording is active
                 if self._recorder.is_active:
-                    overlay_for_rec = _render_recording_overlay(
+                    self._recorder.write_frame(
                         work_frame,
-                        self._key_tracker,
                         keys_res,
                         active_midis,
                         recording_fingers,
@@ -1452,11 +1736,7 @@ class PianoVisionPipeline:
                         fps=self._current_fps,
                         shadow_model_loaded=self._shadow_model_loaded,
                         shadow_latency_ms=shadow_lat,
-                    )
-                    self._recorder.write_frame(
-                        work_frame,
-                        overlay_for_rec,
-                        {
+                        event_record={
                             "page_status": ui_state,
                             "rawPageStatus": raw_page_status,
                             "keys_locked": keys_locked,
@@ -1468,17 +1748,12 @@ class PianoVisionPipeline:
                     )
 
                 # 7. Encode & publish MJPEG frame
-                if self.draw_overlay:
-                    if overlay_for_rec is not None:
-                        vis_frame = overlay_for_rec
-                    elif hasattr(self._key_tracker, "draw_overlay"):
-                        vis_frame = self._key_tracker.draw_overlay(
-                            work_frame.copy(),
-                            keys_res,
-                            active_midis=active_midis,
-                        )
-                    else:
-                        vis_frame = work_frame
+                if self.draw_overlay and hasattr(self._key_tracker, "draw_overlay"):
+                    vis_frame = self._key_tracker.draw_overlay(
+                        work_frame.copy(),
+                        keys_res,
+                        active_midis=active_midis,
+                    )
                 else:
                     vis_frame = work_frame
                 self._encode_and_publish_mjpeg(vis_frame)
@@ -1501,6 +1776,8 @@ class PianoVisionPipeline:
                     "calibrated": calibrated,
                     "darkModeBoost": self._dark_mode_boost,
                     "contactMode": self.contact_mode,
+                    "statusHz": self._status_hz_effective,
+                    "localizeWidth": self.localize_width,
                     "shadowModel": self._shadow_model_name,
                     "shadowModelLoaded": self._shadow_model_loaded,
                     "shadowLatencyMs": shadow_lat,
@@ -1512,7 +1789,7 @@ class PianoVisionPipeline:
                     self._health = health_snap
                 self.transport.update_health(health_snap)
 
-                # 9. Broadcast throttled status JSON (~15-20 Hz)
+                # 9. Broadcast throttled status JSON (30-60 Hz)
                 if force_status or (now_t - self._last_status_sent_t) >= self.status_interval:
                     keys_payload = [
                         {
@@ -1545,6 +1822,8 @@ class PianoVisionPipeline:
                         "videoUrl": self.video_url,
                         "sourceMode": self._source_mode,
                         "bendSim": self.bend_sim,
+                        "statusHz": self._status_hz_effective,
+                        "localizeWidth": self.localize_width,
                         "shadowModel": self._shadow_model_name,
                         "shadowModelLoaded": self._shadow_model_loaded,
                         "shadowLatencyMs": shadow_lat,
@@ -1552,6 +1831,7 @@ class PianoVisionPipeline:
                         "activeFingers": active_fingers_payload,
                         "keys": keys_payload,
                     }
+                    self._last_status_msg = status_msg
                     self.transport.broadcast_json_threadsafe(
                         status_msg,
                         droppable=True,
@@ -1580,6 +1860,8 @@ class PianoVisionPipeline:
             "calibrated": False,
             "darkModeBoost": self._dark_mode_boost,
             "contactMode": self.contact_mode,
+            "statusHz": self._status_hz_effective,
+            "localizeWidth": self.localize_width,
             "shadowModel": self._shadow_model_name,
             "shadowModelLoaded": self._shadow_model_loaded,
             "shadowLatencyMs": shadow_lat,
@@ -1588,30 +1870,34 @@ class PianoVisionPipeline:
         with self._health_lock:
             self._health = health_snap
         self.transport.update_health(health_snap)
+        status_msg = {
+            "type": "status",
+            "state": "SEARCHING",
+            "rawPageStatus": "SEARCHING",
+            "fps": 0,
+            "dotsVisible": 0,
+            "keysLocked": 0,
+            "totalKeys": 25,
+            "bendRmsPx": 0.0,
+            "bendMaxPx": 0.0,
+            "isBent": False,
+            "calibrated": False,
+            "darkModeBoost": self._dark_mode_boost,
+            "videoUrl": self.video_url,
+            "sourceMode": self._source_mode,
+            "bendSim": self.bend_sim,
+            "statusHz": self._status_hz_effective,
+            "localizeWidth": self.localize_width,
+            "shadowModel": self._shadow_model_name,
+            "shadowModelLoaded": self._shadow_model_loaded,
+            "shadowLatencyMs": shadow_lat,
+            **rec_tel,
+            "activeFingers": [],
+            "keys": [],
+        }
+        self._last_status_msg = status_msg
         self.transport.broadcast_json_threadsafe(
-            {
-                "type": "status",
-                "state": "SEARCHING",
-                "rawPageStatus": "SEARCHING",
-                "fps": 0,
-                "dotsVisible": 0,
-                "keysLocked": 0,
-                "totalKeys": 25,
-                "bendRmsPx": 0.0,
-                "bendMaxPx": 0.0,
-                "isBent": False,
-                "calibrated": False,
-                "darkModeBoost": self._dark_mode_boost,
-                "videoUrl": self.video_url,
-                "sourceMode": self._source_mode,
-                "bendSim": self.bend_sim,
-                "shadowModel": self._shadow_model_name,
-                "shadowModelLoaded": self._shadow_model_loaded,
-                "shadowLatencyMs": shadow_lat,
-                **rec_tel,
-                "activeFingers": [],
-                "keys": [],
-            },
+            status_msg,
             droppable=True,
             cache_as_status=True,
         )
@@ -1715,6 +2001,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=f"Output directory for live session recordings (default: {DEFAULT_RECORDINGS_DIR})",
     )
     parser.add_argument(
+        "--localize-width",
+        type=int,
+        default=960,
+        help="Target width for fast scaled PageTracker localization (0 = full-res, default: 960)",
+    )
+    parser.add_argument(
         "--jpeg-quality",
         type=int,
         default=75,
@@ -1723,8 +2015,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--status-hz",
         type=float,
-        default=18.0,
-        help="WebSocket status broadcast rate in Hz (default: 18.0)",
+        default=30.0,
+        help="WebSocket status broadcast rate in Hz, 5..60 (default: 30.0)",
     )
     return parser.parse_args(argv)
 
@@ -1863,6 +2155,7 @@ async def _run_server(args: argparse.Namespace) -> int:
         shadow_model_path=args.shadow_model,
         shadow_int8=args.shadow_int8,
         recordings_dir=args.recordings_dir,
+        localize_width=args.localize_width,
         public_host=args.public_host,
         http_port=args.http_port,
         jpeg_quality=args.jpeg_quality,
