@@ -1,60 +1,124 @@
-# PaperSynthesia · A4 Compact Piano Studio
+<div align="center">
 
-A Synthesia-style interactive web studio, real-time bent-paper computer-vision backend, and Apple M4 Metal GPU contact-shadow neural detector built for the **compact A4 paper piano (`F3–F5`, 25 keys: 15 white + 10 black)**, designed as the modern browser performance and practice companion to the **HACKA_2** paper-piano project.
+<img src="web/public/icon.svg" alt="PaperSynthesia Logo" width="88" height="88" />
 
-## Project Structure
+# PaperSynthesia
 
-- **`web/`** — React 19 + TypeScript + Vite 6 + Tailwind v4 Synthesia studio (`FallingNotesCanvas`, `PianoKeyboard`, `WebPianoSynth`, `PlaybackEngine`, `SongLibraryDrawer`, and live camera `PaperCamHud` with 25-key bent-sheet SVG overlay, `ShadowNet` telemetry, and live `Rec` / `Stop` controls).
-- **`backend/`** — Zero-dependency stdlib `asyncio` WebSocket (`:8765`) + HTTP MJPEG (`:8766/video`) Python vision server bridging `HACKA_2`, our independent **25-key bent-paper deformable mesh tracker**, and **BentContactShadowNet** (LiteRT fingertip contact-shadow detector trained on Apple M4 Metal GPU).
-- **`docs/`** — Forensic audit reports and ML training documentation:
-  - [`docs/AUDIT_SESSION_20261212_145311.md`](docs/AUDIT_SESSION_20261212_145311.md) — 6-auditor visual & code forensic audit of the live 691-frame hackathon recording (`session_20261212_145311`) and Before vs. After replay verification metrics.
-  - [`docs/TRAINING_ARCHITECTURE_AND_FEEDBACK.md`](docs/TRAINING_ARCHITECTURE_AND_FEEDBACK.md) — Full end-to-end architecture, current `BentContactShadowNet-v1.0-metal` baseline, and future Apple M4 Metal GPU training & fine-tuning roadmap.
-- **`recordings/session_20261212_145311/`** — Archived 691-frame (33.06s) live hackathon test recording (`raw_cam.mp4`, `overlay_cam.mp4`, `events.jsonl`) preserved for offline replay verification and future multi-lighting / front-facing training.
+### Print an A4 sheet. Point your webcam. Play real piano — 100% in your browser.
 
-## Reference to `HACKA_2`
+[![Live App](https://img.shields.io/badge/Live_App-papersynthesia.vercel.app-10b981?style=for-the-badge&logo=vercel&logoColor=white)](https://papersynthesia.vercel.app)
+[![Runtime](https://img.shields.io/badge/AI_Runtime-100%25_Browser_LiteRT.js_WASM-38bdf8?style=for-the-badge&logo=webassembly&logoColor=white)](#100-browser-ai--vision-architecture)
+[![ShadowNet AUROC](https://img.shields.io/badge/ShadowNet_v2.2_AUROC-0.9806-8b5cf6?style=for-the-badge)](#verified-model--live-benchmarks)
+[![Stack](https://img.shields.io/badge/React_19_+_Vite_6_+_Tailwind_v4-0f172a?style=for-the-badge&logo=react&logoColor=61dafb)](#repository-map)
 
-This project preserves exact geometric and pedagogical parity with `/Users/teoteo/Desktop/HACKA_2`:
+**[Launch Studio Live → `papersynthesia.vercel.app`](https://papersynthesia.vercel.app)**
 
-- **Exact A4 Compact Key Proportions** (`piano_geometry.py` / `pian_a4_compact.pdf`): 15 white keys (`16.8 × 118 mm`) and 10 black keys (`12.0 × 73 mm`, width ratio `12/16.8`, height ratio `73/118`) spanning MIDI `53` (`F3`) through `77` (`F5`) inside the 4-dot optical tracking canvas (`265 × 178 mm`).
-- **Single-Note HACKA_2 Guided Demo & Follow-the-Glow**: Default demo song (`O să strig în gura mare`) faithfully reproduces `HACKA_2/piano_demo.py`'s `GUIDED_SONG_PHRASES` as a strictly **single-note (monophonic, 1 key at a time)** 8-step sequence (`C4 → D4 → E4 → B3`), alongside 5 curated classic pieces folded cleanly into `F3–F5` and drag-and-drop `.mid` Standard MIDI import.
-- **Individual Per-Key Bent-Paper Tracking (`backend/individual_key_tracker.py`)**: Independently locates and tracks all 25 keys (10 black-key 4-edge subpixel quads, piecewise curved rails, 16 independent tilted white-key dividers, 3-2-3-2 contour fallback, and IDW occlusion hold) so fingertip hit-testing stays exact even when the printed A4 sheet is arched, creased, bowed, or wavy (~8 ms/frame, `25/25` keys & `100%` grid accuracy on bent-paper benchmarks).
+</div>
 
-## BentContactShadowNet (`backend/models/`)
+---
 
-Trained on **Apple M4 Metal GPU** (`tensorflow==2.18.0` + `tensorflow-metal==1.2.0`) via `backend/train_contact_shadow_metal.py` to separate true fingertip contact presses from near-paper hovers even across curved/creased sheet shading:
+## The Idea: Why PaperSynthesia?
 
-- **Physics-Informed Curved-Surface Features (`backend/contact_shadow_features.py`)**: Fits a 2nd-order local paper illumination surface `I_quad(x, y)` per fingertip to remove arched/creased sheet shading gradients, producing an 8-channel `64×64` fine-grained contact-shadow/penumbra crop + 6 physical descriptors (`< 0.3 ms/finger`).
-- **Exported LiteRT Artifacts (`backend/models/`)**:
-  - `backend/models/bent_contact_shadow.tflite` (FP32, `755 KB`)
-  - `backend/models/bent_contact_shadow_int8.tflite` (Full-INT8 float-IO, `273 KB`)
-  - `backend/models/bent_contact_shadow_meta.json` (Platt calibration & validation metrics)
-- **Held-Out Validation (`session_20261202_1815` hover-trap, zero leakage)**:
-  - **Flat paper**: `AUROC 0.9652` (FP32) / `0.9653` (INT8), `94.51%` accuracy, `4.44%` hover FPR
-  - **Bent-arch paper**: `AUROC 0.9624` (FP32) / `0.9628` (INT8), `93.52%` accuracy
-  - **LiteRT CPU Runtime (`backend/contact_shadow_inference.py`)**: `~0.46 ms/finger` median latency
+Learning piano shouldn't require a \$300+ MIDI keyboard, cables, or software installs.
 
-## Web Studio Features (`web/`)
+**PaperSynthesia** turns **a single printed A4 sheet of paper** (`F3–F5`, 25 keys: 15 white + 10 black) and **any laptop or phone webcam** into a real-time, Synthesia-style interactive piano studio — running **100% client-side in your browser** via **LiteRT.js (`@litertjs/core`, WASM XNNPACK)** with zero Python or cloud GPU required.
 
-- **60fps Synthesia Waterfall Stage**: 1:1 horizontally aligned falling-note lanes, glowing strike line, rising particles, measure/beat grid, A–B loop shading, and color-coded hands (electric cyan left hand, emerald mint right hand).
-- **Four Play Modes**: `Watch` (auto-demo), `Practice` (Wait Mode — pauses at the strike line until you press the target key), `Rhythm` (real-time timing grades & streak scoring), and `Freeplay` (rising luminous bars).
-- **Zero-Dependency Web Audio Piano Synth**: Polyphonic layered harmonic synthesis with hammer transient, velocity-mapped filter, sustain, reverb bus, and selectable timbres (`Grand`, `Warm`, `Bright`).
-- **Live Camera + 25-Key Bent-Sheet & ShadowNet HUD**: Streams the live MJPEG feed (`http://localhost:8766/video`) inside a compact or expanded inspector with a 1:1 SVG overlay of all 25 individual tracked key polygons, live `FLAT`/`BENT` warp metrics, `ShadowNet` model badge & per-finger contact-shadow probability rings, bend-simulation controls (`Flat / Arch / Crease / Wave`), and local simulator fallback.
-- **Ergonomic Input**: Click/touch glissando, full 25-key 2-row PC keyboard mapping (`Z–M` / `S–J` for `F3–E4`, `T–]` / `6–-` for `F4–F5`; `Space` Play/Pause, `R` Restart), Web MIDI, and Paper-Cam WebSocket input.
+Even when the paper **arches, curls, or creases** on your desk — or sits under **harsh stage/room lighting** — PaperSynthesia tracks every individual key polygon independently and separates true fingertip key presses from near-paper hovers using a physics-informed contact-shadow neural network.
 
-## Vision Backend (`backend/`)
+---
 
-- **`backend/individual_key_tracker.py`**: `IndividualKeyTracker` detecting all 25 keys independently on flat, arched, creased, or wavy sheets with `map_point_px()` hit-testing.
-- **`backend/contact_shadow_inference.py`**: `BentContactShadowDetector` running `bent_contact_shadow.tflite` (or INT8) via `ai_edge_litert` on each finger's matched bent-key polygon.
-- **`backend/piano_ws_server.py`**: Live capture/CV server integrating `HACKA_2`'s `PageTracker` + `HandPianoTracker` + `IndividualKeyTracker` + `BentContactShadowDetector` (`--contact-mode hybrid | shadow | hacka2`, default `hybrid`).
-  - WebSocket (`ws://localhost:8765`): broadcasts `status` (25 `quadNorm` polygons, bend telemetry, `shadowModel` / `shadowModelLoaded` / `shadowLatencyMs`, active fingers with `shadowProb` / `shadowIntensity`), `note_on` / `note_off`, and accepts UI commands (`set_dark_boost`, `reset_keys`, `calibrate_c4`, `set_bend_sim`, `set_source`).
-  - HTTP (`http://localhost:8766`): serves live MJPEG at `/video`, latest JPEG snapshot at `/frame.jpg`, and JSON telemetry at `/health`.
-- **`backend/bent_paper_benchmark.py`**: Synthetic and real-recording bent-paper accuracy & latency benchmark (`flat`, `arch`, `crease`, `wave`, and hand occlusion).
+## How It Works (3 Steps)
 
-See [`backend/README.md`](backend/README.md) for all CLI flags and WebSocket message schemas.
+1. **Print the Compact A4 Piano** — 25 keys (`F3` to `F5`, MIDI `53–77`) inside a 4-dot optical fiducial canvas (`265 × 178 mm`).
+2. **Open [papersynthesia.vercel.app](https://papersynthesia.vercel.app) & Click `Camera Web`** — Positioned right at the top-center of the bar. Your webcam feeds two neural networks directly inside WebAssembly at ~30 FPS.
+3. **Play in Practice (Wait) Mode** — Falling notes pause cleanly at the strike line until your finger physically touches the printed key. Finish every note of the song to unlock the full-song YouTube celebration!
 
-## Running Locally
+---
 
-### 1. Start the Web UI
+## 100% Browser AI & Vision Architecture
+
+Everything runs locally in the browser tab — camera frames never leave your device:
+
+```mermaid
+flowchart LR
+    CAM["Webcam Stream (getUserMedia, ~30 FPS)"] --> PAGE["ClientPageTracker (4-Dot Homography + Key-Lock)"]
+    PAGE --> KEYS["ClientIndividualKeyTracker (25-Key Bent-Paper Mesh)"]
+    PAGE --> RECT["Perspective Rectification (256x192x3 RGB)"]
+    RECT --> SFN["SheetFingerNet v7.2 (LiteRT WASM -> 96x128x9 Grid)"]
+    KEYS --> CROP["Physics Shadow Crop (64x64x8 + 6 Scalars)"]
+    SFN --> CROP
+    CROP --> SHADOW["BentContactShadowNet v2.2 (LiteRT WASM -> Contact Prob)"]
+    KEYS --> HIT["Individual Key Hit-Test (mapPointPx)"]
+    SFN --> HIT
+    SHADOW --> ENGINE["Practice PlaybackEngine + WebPianoSynth"]
+    HIT --> ENGINE
+    ENGINE --> REWARD["SongCompleteYoutubeModal (Full Track Reward)"]
+```
+
+---
+
+## The Hard Problem We Solved: Touch vs. Hover on Bent Paper
+
+Standard webcam hand-tracking fails on a flat sheet of paper for two reasons:
+1. **No physical key travel** — a finger hovering 4 mm above `C4` looks almost identical in 2D to a finger pressing `C4`.
+2. **Bent & creased paper breaks flat homography & lighting** — arched sheets shift key positions by up to 30+ px and create strong curved illumination gradients that fool naive darkness thresholds.
+
+### Our Physics-Informed Solution
+- **Per-Key Deformable Mesh (`ClientIndividualKeyTracker` / `IndividualKeyTracker`)**: Independently tracks all 25 keys (black-key 4-edge subpixel quads, piecewise curved rails, tilted white-key dividers, and occlusion hold) so fingertip hit-testing stays locked even on arched, creased, or wavy A4 sheets.
+- **Quadratic Surface Subtraction (`I_quad(x, y)`)**: Around each detected fingertip (`SheetFingerNet v7.2`), `contactShadowFeatures.ts` fits a 2nd-order local paper illumination surface `I_quad(x, y)` to factor out curved-sheet shading and stage color casts, extracting an **8-channel `64×64` contact-shadow & penumbra crop** (`r_norm`, `g_norm`, `b_norm`, `shadow_opacity`, `penumbra_sharpness`, `contact_core_zoom`, `contact_seam_grad`, `finger_geom_prior`) plus **6 physical descriptors** (`core_opacity`, `penumbra_sharpness_mean`, `gap_luminance`, `ring_contrast`, `seam_gradient`, `is_dark_key_context`) for **`BentContactShadowNet v2.2`**.
+
+---
+
+## Verified Model & Live Benchmarks
+
+### 1. Neural Models (Shipped in `web/public/models/`)
+
+| Model | Architecture & Size | Key Verified Metrics |
+| --- | --- | --- |
+| **`SheetFingerNet v7.2`** | `233,457` params · `931 KB` TFLite (`256×192×3 → 96×128×9` stride-2, `soft_3x3_decode`) | `0.0%` bare-paper false-positive rate · `2.50 px` mean tip error · `6.35 ms` median inference (`ai_edge_litert`) |
+| **`BentContactShadowNet v2.2`** | `195,202` params · `780 KB` FP32 / `286 KB` INT8 (`64×64×8` + `6` physics scalars, trained on Colab A100 over `15,844` real samples) | **Flat + Arch**: `0.9806` AUROC, `93.58%` acc, `3.62%` hover FPR<br>**Bent-Arch**: `0.9820` AUROC, `94.12%` acc, `3.31%` hover FPR<br>**Unseen Blue Stage**: `0.9108` AUROC<br>**White / Black Keys**: `0.9697` / `0.9622` AUROC |
+
+### 2. Live Session Audit (`recordings/session_20261212_163636`)
+
+Evaluated across `1,172` live frames (`64.77 s` at ~`22.0 FPS`) in [`docs/SESSION_20261212_163636_REPORT.md`](docs/SESSION_20261212_163636_REPORT.md):
+- **`LOCKED` tracking:** `1,172 / 1,172` frames (**`100.0%`**), `25/25` individual keys locked throughout
+- **Bent & flat tracking:** `653` bent frames (median `7.66 px`, max `32.94 px` warp) + `519` flat frames
+- **Clean press separation:** `shadow_prob` median `0.072` (hover) vs. up to `0.986` (press), triggering `440` clean note frames across the guided `C4 → D4 → E4 → B3` phrase
+
+---
+
+## Studio Features (`web/`)
+
+- **Camera Web First (`TopTransportBar` + `PaperCamHud`)**: One-click **Camera Web** button right in the top bar plus centered **Pornește Camera Web** call-to-action on the 16:9 HUD, complete with 25-key bent-sheet SVG polygon overlay, ShadowNet probability rings, front/rear camera flip, dark-room boost, and client-side `.webm` recording.
+- **Practice (Wait) Mode**: Clean 60 FPS waterfall stage aligned 1:1 with the 25-key `F3–F5` keyboard — pauses at the strike line with pulsing target beacons until you press the right key(s).
+- **YouTube Full-Song Celebration**: Finishing a song automatically opens `SongCompleteYoutubeModal` playing the full track (`SScnajQ3b8g`) with **Cântă din nou** and **Deschide pe YouTube** actions.
+- **Zero-Dependency Web Audio Synth**: Polyphonic layered harmonic piano synthesis with hammer transient, velocity-mapped filter, sustain pedal, reverb bus, metronome, and `Grand` / `Warm` / `Bright` timbres.
+- **Built-In Library & `.mid` Import**: Includes the single-note `HACKA_2` guided piece (*O să strig în gura mare*), classics folded cleanly into `F3–F5`, and drag-and-drop Standard MIDI import.
+- **Multi-Input & Mobile PWA**: Play via real A4 paper + webcam, touch/click glissando, 25-key PC keyboard shortcuts, Web MIDI, or the optional local Python vision backend (`ws://localhost:8765`). Installable on iOS/desktop via `manifest.webmanifest`.
+
+---
+
+## Repository Map
+
+| Path | Description |
+| --- | --- |
+| [`web/src/vision/`](web/src/vision/) | 100% browser CV & AI pipeline: `browserPianoEngine.ts`, `pageAndKeyTracker.ts`, `litertModels.ts`, `contactShadowFeatures.ts`, `homography.ts` |
+| [`web/src/engine/playbackEngine.ts`](web/src/engine/playbackEngine.ts) | Practice Wait Mode state machine, chord tolerance, A–B loop, and completion trigger |
+| [`web/src/audio/pianoSynth.ts`](web/src/audio/pianoSynth.ts) | Web Audio API polyphonic piano synthesizer (`Grand`, `Warm`, `Bright`) |
+| [`web/src/components/`](web/src/components/) | `TopTransportBar.tsx`, `FallingNotesCanvas.tsx`, `PianoKeyboard.tsx`, `PaperCamHud.tsx`, `SongCompleteYoutubeModal.tsx`, `SongLibraryDrawer.tsx`, `StageOverlay.tsx` |
+| [`web/public/`](web/public/) | LiteRT.js WASM runtimes (`litert-wasm/`), exported `.tflite` models + metadata (`models/`), and PWA manifest (`manifest.webmanifest`) |
+| [`backend/`](backend/README.md) | Optional Python stdlib WS/MJPEG server (`piano_ws_server.py`), `IndividualKeyTracker` (`individual_key_tracker.py`), Colab/Metal trainers, benchmarks, and viral PiP video generator (`viral_video_template.py`) |
+| [`docs/`](docs/SESSION_20261212_163636_REPORT.md) | Forensic audits ([`AUDIT_SESSION_20261212_145311.md`](docs/AUDIT_SESSION_20261212_145311.md)), live session verification ([`SESSION_20261212_163636_REPORT.md`](docs/SESSION_20261212_163636_REPORT.md)), and training notes ([`TRAINING_ARCHITECTURE_AND_FEEDBACK.md`](docs/TRAINING_ARCHITECTURE_AND_FEEDBACK.md)) |
+| [`recordings/`](recordings/session_20261212_163636/) | Archived multi-lighting and live demo sessions (`raw_cam.mp4`, `overlay_cam.mp4`, `events.jsonl`) for offline replay |
+
+---
+
+## Quick Start
+
+### Option 1 — Instant in Browser (Recommended)
+Open **[https://papersynthesia.vercel.app](https://papersynthesia.vercel.app)** and click **Camera Web**. No install, no backend.
+
+### Option 2 — Run Web Studio Locally
 
 ```bash
 cd web
@@ -62,38 +126,24 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` in a modern desktop browser.
-
-### 2. Start the Live Camera Vision Backend (Optional)
-
-Using the local `.venv` (Apple M4 Metal + LiteRT + OpenCV + MediaPipe):
+Build & typecheck:
 
 ```bash
-# Live webcam (add --auto-fallback to fall back to the demo recording if no camera is attached)
+cd web
+npm run typecheck
+npm run build
+```
+
+### Option 3 — Optional Local Python CV Backend & Benchmarks
+
+```bash
+# Live webcam WS (:8765) + MJPEG (:8766/video) server
 .venv/bin/python backend/piano_ws_server.py --auto-fallback
 
-# Or replay the HACKA_2 recording with live bent-paper simulation (arch | crease | wave | none)
+# Replay archived demo recording with synthetic bent-paper warp (arch | crease | wave | none)
 .venv/bin/python backend/piano_ws_server.py --demo-recording --simulate-bend arch
-```
 
-Then open **Paper Cam** in the top bar and connect to `ws://localhost:8765`.
-
-### 3. Run Benchmarks, Self-Tests & Training
-
-```bash
-# Bent-paper 25-key CV benchmark
+# Run 25-key bent-paper benchmark & LiteRT shadow detector self-test
 .venv/bin/python backend/bent_paper_benchmark.py
-
-# BentContactShadowNet LiteRT self-test (flat + bent-arch)
 .venv/bin/python backend/contact_shadow_inference.py
-
-# Retrain BentContactShadowNet on Apple M4 Metal GPU
-.venv/bin/python backend/train_contact_shadow_metal.py
 ```
-
-### Web Scripts (`web/`)
-
-- `npm run dev` — Start Vite development server
-- `npm run typecheck` — Run strict TypeScript checking (`tsc --noEmit`)
-- `npm run build` — Typecheck and create production bundle in `web/dist`
-- `npm run preview` — Preview production build locally
