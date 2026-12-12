@@ -34,6 +34,8 @@ export interface ShadowPrediction {
   rawLogit: number;
   shadowIntensity: number;
   penumbraSharpness: number;
+  threshold: number;
+  isDarkKey: boolean;
   latencyMs: number;
 }
 
@@ -74,12 +76,26 @@ export async function ensureLiteRtLoaded(): Promise<void> {
 }
 
 function sigmoid(x: number): number {
+  if (!Number.isFinite(x)) return x === Infinity ? 1.0 : 0.0;
   const xc = x < -30 ? -30 : x > 30 ? 30 : x;
   return 1.0 / (1.0 + Math.exp(-xc));
 }
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (Number.isNaN(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function parseFinite(
+  val: unknown,
+  fallback: number,
+  lo?: number,
+  hi?: number,
+): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  if (lo !== undefined && val < lo) return fallback;
+  if (hi !== undefined && val > hi) return fallback;
+  return val;
 }
 
 function shapeProduct(shape: Int32Array | readonly number[]): number {
@@ -180,6 +196,9 @@ export class SheetFingerNetV72Browser {
     this.gridW = outShape && outShape.length === 4 && outShape[2] > 0 ? outShape[2] : (meta.grid_w ?? 128);
     this.outChannels =
       outShape && outShape.length === 4 && outShape[3] > 0 ? outShape[3] : (meta.output_channels ?? 9);
+    if (this.outChannels < 5) {
+      throw new Error(`SheetFingerNetV72Browser expected >= 5 output channels, got ${this.outChannels}`);
+    }
 
     this.uMin = meta.u_min ?? -0.15;
     const uMax = meta.u_max ?? 1.15;
@@ -234,6 +253,9 @@ export class SheetFingerNetV72Browser {
           : rectRgbFloat01.subarray(0, expectedLen);
       tIn = new Tensor(inputSlice, [1, this.rectH, this.rectW, 3]);
       outs = await this.model.run([tIn]);
+      if (this.disposed || outs.length === 0 || !outs[0]) {
+        return [];
+      }
       const rawOut = await outs[0].data();
       gridData = rawOut instanceof Float32Array ? rawOut : new Float32Array(rawOut as ArrayLike<number>);
     } finally {
@@ -241,6 +263,7 @@ export class SheetFingerNetV72Browser {
       for (let i = 0; i < outs.length; i++) safeDeleteTensor(outs[i]);
     }
 
+    if (this.disposed) return [];
     return this.decodeGrid(gridData, H_normToCam);
   }
 
@@ -249,6 +272,10 @@ export class SheetFingerNetV72Browser {
     const W = this.gridW;
     const C = this.outChannels;
     const totalCells = H * W;
+    if (grid.length < totalCells * C) {
+      this.ageUnmatchedTracks(new Set());
+      return [];
+    }
     const probs = this.probsBuf;
 
     // 1. Compute calibrated peak probabilities from ch0 logits
@@ -330,7 +357,8 @@ export class SheetFingerNetV72Browser {
         let maxLogit = -Infinity;
         for (let ny = y0; ny <= y1; ny++) {
           for (let nx = x0; nx <= x1; nx++) {
-            const lv = 2.0 * grid[(ny * W + nx) * C];
+            const rawL = grid[(ny * W + nx) * C];
+            const lv = Number.isFinite(rawL) ? 2.0 * rawL : -60.0;
             if (lv > maxLogit) maxLogit = lv;
           }
         }
@@ -340,7 +368,9 @@ export class SheetFingerNetV72Browser {
         const coords: Array<[number, number]> = [];
         for (let ny = y0; ny <= y1; ny++) {
           for (let nx = x0; nx <= x1; nx++) {
-            const w = Math.exp(2.0 * grid[(ny * W + nx) * C] - maxLogit);
+            const rawL = grid[(ny * W + nx) * C];
+            const lv = Number.isFinite(rawL) ? 2.0 * rawL : -60.0;
+            const w = Math.exp(lv - maxLogit);
             weights.push(w);
             coords.push([nx, ny]);
             wSum += w;
@@ -351,21 +381,29 @@ export class SheetFingerNetV72Browser {
           const wij = weights[i] * invW;
           const [nx, ny] = coords[i];
           const base = (ny * W + nx) * C;
-          const dx = clamp(grid[base + 1], -1.1, 2.1);
-          const dy = clamp(grid[base + 2], -1.1, 2.1);
+          const rawDx = grid[base + 1];
+          const rawDy = grid[base + 2];
+          const rawDu = grid[base + 3];
+          const rawDv = grid[base + 4];
+          const dx = clamp(Number.isFinite(rawDx) ? rawDx : 0, -1.1, 2.1);
+          const dy = clamp(Number.isFinite(rawDy) ? rawDy : 0, -1.1, 2.1);
           tipRx += wij * (nx + dx) * strideX;
           tipRy += wij * (ny + dy) * strideY;
-          dipDu += wij * grid[base + 3];
-          dipDv += wij * grid[base + 4];
+          dipDu += wij * (Number.isFinite(rawDu) ? rawDu : 0);
+          dipDv += wij * (Number.isFinite(rawDv) ? rawDv : 0);
         }
       } else {
         const base = idx * C;
-        const dx = clamp(grid[base + 1], -0.5, 1.5);
-        const dy = clamp(grid[base + 2], -0.5, 1.5);
+        const rawDx = grid[base + 1];
+        const rawDy = grid[base + 2];
+        const rawDu = grid[base + 3];
+        const rawDv = grid[base + 4];
+        const dx = clamp(Number.isFinite(rawDx) ? rawDx : 0, -0.5, 1.5);
+        const dy = clamp(Number.isFinite(rawDy) ? rawDy : 0, -0.5, 1.5);
         tipRx = (gx + dx) * strideX;
         tipRy = (gy + dy) * strideY;
-        dipDu = grid[base + 3];
-        dipDv = grid[base + 4];
+        dipDu = Number.isFinite(rawDu) ? rawDu : 0;
+        dipDv = Number.isFinite(rawDv) ? rawDv : 0;
       }
 
       // Rectified pixels -> canonical sheet (u, v) matching H_RECT_TO_NORM
@@ -515,6 +553,13 @@ interface BentContactShadowMeta {
   temperature: number;
   logit_bias: number;
   threshold: number;
+  temperature_white: number;
+  logit_bias_white: number;
+  threshold_white: number;
+  temperature_black: number;
+  logit_bias_black: number;
+  threshold_black: number;
+  dark_key_phys_threshold: number;
 }
 
 export class BentContactShadowBrowser {
@@ -522,34 +567,53 @@ export class BentContactShadowBrowser {
   readonly threshold: number;
   readonly temperature: number;
   readonly logitBias: number;
+  readonly temperatureWhite: number;
+  readonly logitBiasWhite: number;
+  readonly thresholdWhite: number;
+  readonly temperatureBlack: number;
+  readonly logitBiasBlack: number;
+  readonly thresholdBlack: number;
+  readonly darkKeyPhysThreshold: number;
 
   private readonly model: CompiledModel;
   private readonly cropInputPos: number;
   private readonly physInputPos: number;
   private readonly logitOutputPos: number;
   private readonly maskOutputPos: number;
+  private readonly cropBuf = new Float32Array(64 * 64 * 8);
+  private readonly physBuf = new Float32Array(6);
   private disposed = false;
 
   private constructor(model: CompiledModel, meta: Partial<BentContactShadowMeta>) {
     this.model = model;
-    this.version = meta.version ?? 'BentContactShadowNet-v2.2-colab-a100';
-    const temp = meta.temperature ?? 0.85;
-    this.temperature = temp >= 0.1 && temp <= 10.0 ? temp : 0.85;
-    this.logitBias = meta.logit_bias ?? 0.2;
-    this.threshold = meta.threshold ?? 0.5;
+    this.version = typeof meta.version === 'string' && meta.version.length > 0
+      ? meta.version
+      : 'BentContactShadowNet-v1.0';
+    this.temperature = parseFinite(meta.temperature, 1.0, 0.1, 10.0);
+    this.logitBias = parseFinite(meta.logit_bias, 0.0);
+    this.threshold = parseFinite(meta.threshold, 0.5, 0.01, 0.99);
+    this.darkKeyPhysThreshold = parseFinite(meta.dark_key_phys_threshold, 0.5, 0.0, 1.0);
+
+    // Backwards-compatible per-key-type Platt calibration (falls back cleanly to global v2.2 params)
+    this.temperatureWhite = parseFinite(meta.temperature_white, this.temperature, 0.1, 10.0);
+    this.logitBiasWhite = parseFinite(meta.logit_bias_white, this.logitBias);
+    this.thresholdWhite = parseFinite(meta.threshold_white, this.threshold, 0.01, 0.99);
+    this.temperatureBlack = parseFinite(meta.temperature_black, this.temperature, 0.1, 10.0);
+    this.logitBiasBlack = parseFinite(meta.logit_bias_black, this.logitBias);
+    this.thresholdBlack = parseFinite(meta.threshold_black, this.threshold, 0.01, 0.99);
 
     const inDetails: readonly TensorDetails[] = model.getInputDetails();
     let cropPos = -1;
     let physPos = -1;
     for (let i = 0; i < inDetails.length; i++) {
       const shp = inDetails[i].shape;
-      if (shp.length === 4) {
+      if (shp.length === 4 && shp[1] === 64 && shp[2] === 64 && shp[3] === 8) {
         cropPos = i;
-      } else if (shp.length === 2) {
+      } else if (shp.length === 2 && shp[1] === 6) {
         physPos = i;
       }
     }
-    if (cropPos < 0 || physPos < 0) {
+    if (cropPos < 0 || physPos < 0 || cropPos === physPos) {
       throw new Error(
         `BentContactShadowBrowser unexpected input tensors: ${inDetails
           .map((d) => `${d.name}[${Array.from(d.shape).join(',')}]`)
@@ -581,6 +645,11 @@ export class BentContactShadowBrowser {
     this.maskOutputPos = maskPos;
   }
 
+  getThreshold(isDarkKey?: boolean): number {
+    if (isDarkKey === undefined) return this.threshold;
+    return isDarkKey ? this.thresholdBlack : this.thresholdWhite;
+  }
+
   static async load(
     modelUrl: string = DEFAULT_SHADOW_MODEL_URL,
     metaUrl: string = DEFAULT_SHADOW_META_URL,
@@ -608,6 +677,8 @@ export class BentContactShadowBrowser {
         rawLogit: -10,
         shadowIntensity: 0,
         penumbraSharpness: 0,
+        threshold: this.threshold,
+        isDarkKey: false,
         latencyMs: 0,
       };
     }
@@ -621,12 +692,21 @@ export class BentContactShadowBrowser {
       dipPx,
       keyQuadPx,
       fingerScalePx,
+      this.cropBuf,
+      this.physBuf,
     );
+
+    const isDarkKey = Number.isFinite(phys[5]) && phys[5] >= this.darkKeyPhysThreshold;
+    const temp = isDarkKey ? this.temperatureBlack : this.temperatureWhite;
+    const bias = isDarkKey ? this.logitBiasBlack : this.logitBiasWhite;
+    const thr = isDarkKey ? this.thresholdBlack : this.thresholdWhite;
+    const coreOpacity = clamp(phys[0], 0, 1);
+    const penumbraSharpness = clamp(phys[1], 0, 1);
 
     let tCrop: Tensor | null = null;
     let tPhys: Tensor | null = null;
     let outs: Tensor[] = [];
-    let rawLogit = 0;
+    let rawLogit = -10;
     let maskPeak = 0;
 
     try {
@@ -638,16 +718,31 @@ export class BentContactShadowBrowser {
       inputs[this.physInputPos] = tPhys;
 
       outs = await this.model.run(inputs);
+      if (this.disposed) {
+        return {
+          prob: 0,
+          rawLogit: -10,
+          shadowIntensity: 0,
+          penumbraSharpness: 0,
+          threshold: thr,
+          isDarkKey,
+          latencyMs: 0,
+        };
+      }
 
-      const logitRaw = await outs[this.logitOutputPos].data();
-      rawLogit = Number(logitRaw[0]);
+      const logitTensor = outs[this.logitOutputPos];
+      if (logitTensor) {
+        const logitRaw = await logitTensor.data();
+        const candidate = logitRaw.length > 0 ? Number(logitRaw[0]) : -10;
+        rawLogit = Number.isFinite(candidate) ? candidate : -10;
+      }
 
       if (this.maskOutputPos >= 0 && outs[this.maskOutputPos]) {
         const maskRaw = await outs[this.maskOutputPos].data();
         let peak = 0;
         for (let i = 0; i < maskRaw.length; i++) {
           const v = Number(maskRaw[i]);
-          if (v > peak) peak = v;
+          if (Number.isFinite(v) && v > peak) peak = v;
         }
         maskPeak = clamp(peak, 0, 1);
       }
@@ -657,9 +752,7 @@ export class BentContactShadowBrowser {
       for (let i = 0; i < outs.length; i++) safeDeleteTensor(outs[i]);
     }
 
-    const prob = sigmoid((rawLogit + this.logitBias) / this.temperature);
-    const coreOpacity = clamp(phys[0], 0, 1);
-    const penumbraSharpness = clamp(phys[1], 0, 1);
+    const prob = sigmoid((rawLogit + bias) / temp);
     const shadowIntensity = clamp(0.55 * maskPeak + 0.45 * coreOpacity, 0, 1);
     const latencyMs = performance.now() - t0;
 
@@ -668,6 +761,8 @@ export class BentContactShadowBrowser {
       rawLogit,
       shadowIntensity,
       penumbraSharpness,
+      threshold: thr,
+      isDarkKey,
       latencyMs,
     };
   }

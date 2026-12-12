@@ -179,6 +179,22 @@ def _as_pt2(pt: Point2D) -> np.ndarray:
     return arr[:2]
 
 
+def _parse_quad4(key_quad_px: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """Validate and return `(4, 2)` float64 quad if finite, else None."""
+    if key_quad_px is None:
+        return None
+    q_arr = np.asarray(key_quad_px, dtype=np.float64)
+    if q_arr.ndim == 2 and q_arr.shape[0] >= 4 and q_arr.shape[1] >= 2:
+        q = q_arr[:4, :2]
+    elif q_arr.ndim == 1 and q_arr.size >= 8 and q_arr.size % 2 == 0:
+        q = q_arr.reshape(-1, 2)[:4]
+    else:
+        return None
+    if not np.all(np.isfinite(q)):
+        return None
+    return q
+
+
 def _resolve_basis_and_scale(
     tip_px: Point2D,
     dip_px: Optional[Point2D] = None,
@@ -191,27 +207,28 @@ def _resolve_basis_and_scale(
     individual bent key's local vertical axis if `dip_px` is omitted).
     """
     p_tip = _as_pt2(tip_px)
+    if p_tip.size < 2 or not np.all(np.isfinite(p_tip)):
+        p_tip = np.array([0.0, 0.0], dtype=np.float64)
 
     key_axis: Optional[np.ndarray] = None
     key_width_px: float = 0.0
-    if key_quad_px is not None:
-        q = np.asarray(key_quad_px, dtype=np.float64).reshape(-1, 2)
-        if q.shape[0] >= 4 and np.all(np.isfinite(q[:4])):
-            tl, tr, br, bl = q[0], q[1], q[2], q[3]
-            w_top = float(np.linalg.norm(tr - tl))
-            w_bot = float(np.linalg.norm(br - bl))
-            key_width_px = 0.5 * (w_top + w_bot)
-            # Upward along the key (bottom rail -> top rail) matches playing finger direction
-            v_up = 0.5 * ((tl - bl) + (tr - br))
-            n_up = float(np.linalg.norm(v_up))
-            if n_up > 1e-3:
-                key_axis = v_up / n_up
+    q = _parse_quad4(key_quad_px)
+    if q is not None:
+        tl, tr, br, bl = q[0], q[1], q[2], q[3]
+        w_top = float(np.linalg.norm(tr - tl))
+        w_bot = float(np.linalg.norm(br - bl))
+        key_width_px = 0.5 * (w_top + w_bot)
+        # Upward along the key (bottom rail -> top rail) matches playing finger direction
+        v_up = 0.5 * ((tl - bl) + (tr - br))
+        n_up = float(np.linalg.norm(v_up))
+        if n_up > 1e-3:
+            key_axis = v_up / n_up
 
     d_up: Optional[np.ndarray] = None
     d_tip_dip: float = 0.0
     if dip_px is not None:
         p_dip = _as_pt2(dip_px)
-        if np.all(np.isfinite(p_dip)):
+        if p_dip.size >= 2 and np.all(np.isfinite(p_dip)):
             vec = p_tip - p_dip
             d_tip_dip = float(np.linalg.norm(vec))
             if d_tip_dip > 2.5:
@@ -226,8 +243,9 @@ def _resolve_basis_and_scale(
     if d_up is None:
         d_up = key_axis if key_axis is not None else np.array([0.0, -1.0], dtype=np.float64)
 
-    if finger_scale_px is not None and math.isfinite(float(finger_scale_px)):
-        s_px = max(float(finger_scale_px), MIN_FINGER_SCALE_PX)
+    fs_val = float(finger_scale_px) if finger_scale_px is not None else float("nan")
+    if math.isfinite(fs_val):
+        s_px = max(fs_val, MIN_FINGER_SCALE_PX)
     elif d_tip_dip > 1e-3:
         floor_k = 0.36 * key_width_px if key_width_px > 6.0 else 0.0
         s_px = max(d_tip_dip, floor_k, 10.0)
@@ -329,7 +347,7 @@ def _estimate_paper_wb_gains(small_bgr_f32: np.ndarray) -> Tuple[np.ndarray, Tup
 
     # Compute white-balanced paper reference (a_paper, b_paper) in OpenCV 8-bit Lab
     wb_med = np.clip(
-        np.array([[[med_b * gains[0], med_g * gains[1], med_r * gains[2]]]], dtype=np.float32),
+        np.round(np.array([[[med_b * gains[0], med_g * gains[1], med_r * gains[2]]]], dtype=np.float32)),
         0.0,
         255.0,
     ).astype(np.uint8)
@@ -403,6 +421,8 @@ def _fit_curved_paper_surface(
 
     cand_vals = y_s[cand]
     p85 = _fast_quantile(cand_vals, 0.85) if cand_vals.size > 0 else _fast_quantile(gray_64.ravel(), 0.85)
+    if not math.isfinite(p85):
+        p85 = MIN_I_QUAD
     p85 = max(p85, MIN_I_QUAD)
 
     # Exclude black printed keys / dividers (< 44% of local bright paper)
@@ -430,6 +450,8 @@ def _fit_curved_paper_surface(
         ata = np.einsum("ni,nj->ij", A, A, optimize=False) + _EYE6_REG
         aty = np.einsum("ni,n->i", A, yv, optimize=False)
         coef = np.linalg.solve(ata, aty)
+        if not np.all(np.isfinite(coef)):
+            raise np.linalg.LinAlgError("Non-finite quadratic fit coefficients")
         # Pass 2: MAD-trimmed robust refit (rejects cast shadow patches on outer paper)
         pred = np.einsum("ni,i->n", A, coef, optimize=False)
         resid = yv - pred
@@ -442,7 +464,9 @@ def _fit_curved_paper_surface(
             yi = yv[inliers]
             ata_i = np.einsum("ni,nj->ij", Ai, Ai, optimize=False) + _EYE6_REG
             aty_i = np.einsum("ni,n->i", Ai, yi, optimize=False)
-            coef = np.linalg.solve(ata_i, aty_i)
+            coef_refit = np.linalg.solve(ata_i, aty_i)
+            if np.all(np.isfinite(coef_refit)):
+                coef = coef_refit
     except np.linalg.LinAlgError:
         coef = np.array([p85, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
 
@@ -487,12 +511,9 @@ def _estimate_dark_key_context(
     paper_ref_p85: float,
 ) -> float:
     """Return [0..1] estimate of whether the fingertip lies on/adjacent to a black key."""
-    score = float(np.clip(dark_ink_frac * 1.8, 0.0, 1.0))
-    if key_quad_px is None:
-        return score
-
-    q = np.asarray(key_quad_px, dtype=np.float64).reshape(-1, 2)
-    if q.shape[0] < 4 or not np.all(np.isfinite(q[:4])):
+    score = float(np.clip(dark_ink_frac * 1.8, 0.0, 1.0)) if math.isfinite(dark_ink_frac) else 0.0
+    q = _parse_quad4(key_quad_px)
+    if q is None:
         return score
 
     # Sample 3 interior points near the upper/middle key body (away from finger tip)
@@ -503,12 +524,15 @@ def _estimate_dark_key_context(
     luma_samples = []
     for alpha in (0.18, 0.32, 0.48):
         pt = (1.0 - alpha) * top_mid + alpha * bot_mid
+        if not (math.isfinite(float(pt[0])) and math.isfinite(float(pt[1]))):
+            continue
         xi = int(round(pt[0]))
         yi = int(round(pt[1]))
         if 0 <= xi < w and 0 <= yi < h:
             bgr = frame_bgr[yi, xi]
             luma = 0.114 * float(bgr[0]) + 0.587 * float(bgr[1]) + 0.299 * float(bgr[2])
-            luma_samples.append(luma)
+            if math.isfinite(luma):
+                luma_samples.append(luma)
     if luma_samples:
         med_luma = float(np.median(luma_samples))
         key_dark = float(np.clip(1.0 - med_luma / max(paper_ref_p85 * 0.72, 18.0), 0.0, 1.0))
@@ -542,8 +566,27 @@ def extract_bent_contact_shadow_crop(
           - `phys_6_f32`: `(6,)` float32
           - `pseudo_shadow_mask_16x16_f32`: `(16, 16, 1)` float32 in `[0, 1]`
     """
+    arr_bgr = np.asarray(frame_bgr)
+    p_tip_raw = np.asarray(tip_px, dtype=np.float64).reshape(-1)
+    if (
+        arr_bgr.ndim != 3
+        or arr_bgr.shape[0] <= 0
+        or arr_bgr.shape[1] <= 0
+        or arr_bgr.shape[2] < 3
+        or p_tip_raw.size < 2
+        or not np.all(np.isfinite(p_tip_raw[:2]))
+    ):
+        crop = np.zeros((CROP_SIZE, CROP_SIZE, CROP_CHANNELS), dtype=np.float32)
+        crop[:, :, 7] = _FINGER_GEOM_PRIOR_64
+        phys = np.zeros((PHYS_DIM,), dtype=np.float32)
+        pseudo_shadow_mask = np.zeros((MASK_SIZE, MASK_SIZE, 1), dtype=np.float32)
+        return crop, phys, pseudo_shadow_mask
+
+    if arr_bgr.shape[2] > 3:
+        arr_bgr = arr_bgr[:, :, :3]
+
     p_tip, e_x, e_y, s_px = _resolve_basis_and_scale(
-        tip_px, dip_px=dip_px, key_quad_px=key_quad_px, finger_scale_px=finger_scale_px
+        p_tip_raw[:2], dip_px=dip_px, key_quad_px=key_quad_px, finger_scale_px=finger_scale_px
     )
 
     m_canon = _build_inverse_affine(
@@ -555,14 +598,19 @@ def extract_bent_contact_shadow_crop(
 
     flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
     patch_canon_u8 = cv2.warpAffine(
-        frame_bgr, m_canon, (CROP_SIZE, CROP_SIZE), flags=flags, borderMode=cv2.BORDER_REPLICATE
+        arr_bgr, m_canon, (CROP_SIZE, CROP_SIZE), flags=flags, borderMode=cv2.BORDER_REPLICATE
     )
     patch_zoom_u8 = cv2.warpAffine(
-        frame_bgr, m_zoom, (CROP_SIZE, CROP_SIZE), flags=flags, borderMode=cv2.BORDER_REPLICATE
+        arr_bgr, m_zoom, (CROP_SIZE, CROP_SIZE), flags=flags, borderMode=cv2.BORDER_REPLICATE
     )
 
     patch_canon_raw = patch_canon_u8.astype(np.float32)
     patch_zoom_raw = patch_zoom_u8.astype(np.float32)
+    if not np.issubdtype(arr_bgr.dtype, np.integer):
+        if not np.all(np.isfinite(patch_canon_raw)):
+            patch_canon_raw = np.nan_to_num(patch_canon_raw, nan=0.0, posinf=255.0, neginf=0.0)
+        if not np.all(np.isfinite(patch_zoom_raw)):
+            patch_zoom_raw = np.nan_to_num(patch_zoom_raw, nan=0.0, posinf=255.0, neginf=0.0)
 
     # Paper-anchored local white balance (neutralizes blue stage LEDs / arbitrary color casts)
     small_bgr_raw = cv2.resize(patch_canon_raw, (_FIT_SIZE, _FIT_SIZE), interpolation=cv2.INTER_AREA)
@@ -636,7 +684,7 @@ def extract_bent_contact_shadow_crop(
             1.0,
         )
     )
-    is_dark_key = _estimate_dark_key_context(frame_bgr, key_quad_px, dark_ink_frac, paper_p85)
+    is_dark_key = _estimate_dark_key_context(arr_bgr, key_quad_px, dark_ink_frac, paper_p85)
 
     phys = np.array(
         [

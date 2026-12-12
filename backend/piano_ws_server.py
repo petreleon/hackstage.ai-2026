@@ -24,6 +24,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import queue
 import select
@@ -96,23 +97,31 @@ class _LatestFrameGrabber:
         self._latest_ts: float = 0.0
         self._seq: int = 0
         self._stop = threading.Event()
+        self._release_on_exit = False
         self._thread = threading.Thread(target=self._run, name="webcam-grabber", daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
-        while not self._stop.is_set():
-            if not self._cap.isOpened():
-                break
-            ok, frame = self._cap.read()
-            ts = time.monotonic()
-            if ok and frame is not None:
-                with self._cond:
-                    self._latest_frame = frame
-                    self._latest_ts = ts
-                    self._seq += 1
-                    self._cond.notify_all()
-            else:
-                self._stop.wait(0.005)
+        try:
+            while not self._stop.is_set():
+                if not self._cap.isOpened():
+                    break
+                ok, frame = self._cap.read()
+                ts = time.monotonic()
+                if ok and frame is not None:
+                    with self._cond:
+                        self._latest_frame = frame
+                        self._latest_ts = ts
+                        self._seq += 1
+                        self._cond.notify_all()
+                else:
+                    self._stop.wait(0.005)
+        finally:
+            if self._release_on_exit:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
 
     def read_latest(
         self, last_seq: int, timeout: float = 0.05
@@ -124,11 +133,15 @@ class _LatestFrameGrabber:
                 return True, self._latest_frame, self._latest_ts, self._seq
             return False, None, time.monotonic(), self._seq
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self._stop.set()
         with self._cond:
             self._cond.notify_all()
-        self._thread.join(timeout=1.0)
+        self._thread.join(timeout=2.0)
+        if self._thread.is_alive():
+            self._release_on_exit = True
+            return False
+        return True
 
 
 def _apply_dark_mode_boost(frame_bgr: np.ndarray) -> np.ndarray:
@@ -218,7 +231,10 @@ def _finger_numeric_id(finger: Any, fallback_idx: int) -> int:
 
 
 def _clamp01(v: float) -> float:
-    return max(0.0, min(1.0, float(v)))
+    f = float(v)
+    if not math.isfinite(f):
+        return 0.0
+    return max(0.0, min(1.0, f))
 
 
 def _find_dip_px(
@@ -257,6 +273,28 @@ def _find_dip_px(
             best_dist = dist
             best_dip = (float(arr[dip_idx, 0]), float(arr[dip_idx, 1]))
     return best_dip
+
+
+def _resolve_shadow_threshold(
+    detector: Any,
+    shadow_pred: Any,
+    is_dark_key: bool,
+) -> float:
+    """Resolve per-key calibrated threshold with clean fallback to v2.2 global threshold."""
+    pred_th = getattr(shadow_pred, "threshold", None)
+    if isinstance(pred_th, (int, float)) and math.isfinite(float(pred_th)):
+        th = float(pred_th)
+    elif hasattr(detector, "threshold_for_key"):
+        th = float(detector.threshold_for_key(is_dark_key))
+    elif is_dark_key and getattr(detector, "threshold_black", None) is not None:
+        th = float(getattr(detector, "threshold_black"))
+    elif (not is_dark_key) and getattr(detector, "threshold_white", None) is not None:
+        th = float(getattr(detector, "threshold_white"))
+    else:
+        th = float(getattr(detector, "threshold", 0.50))
+    if not math.isfinite(th):
+        return 0.50
+    return max(0.05, min(0.95, th))
 
 
 def _normalize_shadow_prob(prob: float, threshold: float) -> float:
@@ -496,8 +534,22 @@ class _SessionRecorder:
 
             events_path = session_dir / "events.jsonl"
             events_fh = events_path.open("w", encoding="utf-8", buffering=1)
-
             q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=self._queue_size)
+            worker = threading.Thread(
+                target=self._writer_loop,
+                args=(q, session_dir, fps, events_fh, key_tracker),
+                name="session-recorder-writer",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except Exception:
+                try:
+                    events_fh.close()
+                except Exception:
+                    pass
+                raise
+
             self._session_dir = session_dir
             self._session_rel = self._to_relative_label(session_dir)
             self._started_at = time.monotonic()
@@ -505,15 +557,7 @@ class _SessionRecorder:
             self._fps = fps
             self._queue = q
             self._active = True
-
-            worker = threading.Thread(
-                target=self._writer_loop,
-                args=(q, session_dir, fps, events_fh, key_tracker),
-                name="session-recorder-writer",
-                daemon=True,
-            )
             self._writer_thread = worker
-            worker.start()
             return self._session_rel
 
     def write_frame(
@@ -857,18 +901,20 @@ class PianoVisionPipeline:
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread is not None:
-            self._thread.join(timeout=3.0)
+            self._thread.join(timeout=5.0)
+        thread_stopped = self._thread is None or not self._thread.is_alive()
         self._recorder.stop()
         try:
-            self._ikt_executor.shutdown(wait=True)
+            self._ikt_executor.shutdown(wait=thread_stopped)
         except Exception:
             pass
-        self._release_capture()
-        if self._engine is not None:
-            try:
-                self._engine.close()
-            except Exception:
-                pass
+        if thread_stopped:
+            self._release_capture()
+            if self._engine is not None:
+                try:
+                    self._engine.close()
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------------
     # Engine & capture initialization
@@ -906,10 +952,17 @@ class PianoVisionPipeline:
             self._shadow_model_loaded = bool(getattr(detector, "is_loaded", True))
             self._shadow_model_name = str(getattr(detector, "version", "BentContactShadowNet"))
             info = detector.model_info()
+            tw = getattr(detector, "threshold_white", None)
+            tb = getattr(detector, "threshold_black", None)
+            thr_desc = (
+                f"thr_w={float(tw):.2f}, thr_b={float(tb):.2f}"
+                if (tw is not None and tb is not None)
+                else f"threshold={detector.threshold:.2f}"
+            )
             print(
                 f"[piano_ws_server] Loaded {self._shadow_model_name} "
                 f"({info.get('quantization', 'fp32')}, runtime={info.get('runtime', 'litert')}, "
-                f"contact_mode={self.contact_mode}, threshold={detector.threshold:.2f})"
+                f"contact_mode={self.contact_mode}, {thr_desc})"
             )
         except FileNotFoundError as exc:
             print(f"[piano_ws_server] BentContactShadowDetector model not found ({exc}); degrading to HACKA_2 contact.")
@@ -957,17 +1010,19 @@ class PianoVisionPipeline:
             self._analyze_quality_fn = getattr(pd, "analyze_frame_quality", None)
 
     def _release_capture(self) -> None:
+        grabber_stopped = True
         if self._grabber is not None:
             try:
-                self._grabber.stop()
+                grabber_stopped = self._grabber.stop()
             except Exception:
-                pass
+                grabber_stopped = False
             self._grabber = None
         if self._cap is not None:
-            try:
-                self._cap.release()
-            except Exception:
-                pass
+            if grabber_stopped:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
             self._cap = None
 
     def _open_source(self, mode: str) -> None:
@@ -1342,504 +1397,554 @@ class PianoVisionPipeline:
 
         try:
             while not self._stop_event.is_set():
-                if self._drain_commands():
-                    pending_force_status = True
+                try:
+                    if self._drain_commands():
+                        pending_force_status = True
 
-                frame = self._read_next_frame()
-                if frame is None:
-                    if self._capture_error is not None:
-                        now = time.monotonic()
-                        if pending_force_status or (now - last_placeholder_t > 0.5):
-                            placeholder = _make_placeholder_frame(
-                                self._capture_error,
-                                "Switch source to Demo Video in HUD or launch with --demo-recording",
-                            )
-                            self._encode_and_publish_mjpeg(placeholder)
-                            self._publish_error_status()
-                            last_placeholder_t = now
-                            pending_force_status = False
-                        time.sleep(0.05)
-                    else:
-                        if pending_force_status:
-                            self._broadcast_idle_telemetry()
-                            pending_force_status = False
-                        time.sleep(0.004)
-                    continue
-
-                # Cap oversized live camera feeds (e.g. 1080p/4K Continuity Camera) to 1280px wide
-                if self._source_mode == "camera" and frame.shape[1] > 1280:
-                    ch, cw = frame.shape[:2]
-                    frame = cv2.resize(
-                        frame,
-                        (1280, max(1, int(round(ch * 1280.0 / float(cw))))),
-                        interpolation=cv2.INTER_AREA,
-                    )
-
-                force_status = pending_force_status
-                pending_force_status = False
-
-                now_t = time.monotonic()
-                self._fps_times.append(now_t)
-                if len(self._fps_times) >= 2:
-                    span = self._fps_times[-1] - self._fps_times[0]
-                    if span > 1e-3:
-                        self._current_fps = int(round((len(self._fps_times) - 1) / span))
-
-                # 1. Optional dark mode boost + synthetic bend warp BEFORE tracking
-                work_frame = frame
-                if self._dark_mode_boost:
-                    work_frame = _apply_dark_mode_boost(work_frame)
-
-                if self.bend_sim != "none" and self._apply_bend_fn is not None:
-                    try:
-                        work_frame = self._apply_bend_fn(
-                            work_frame,
-                            self.bend_sim,
-                            strength=self.bend_strength,
-                        )
-                    except TypeError:
-                        work_frame = self._apply_bend_fn(work_frame, self.bend_sim)
-
-                h_img, w_img = work_frame.shape[:2]
-
-                # 2. Run scaled HACKA_2 PageTracker on unmodified work_frame, then paper-anchored WB
-                # and overlapped IndividualKeyTracker + HandPianoTracker!
-                skeletons: List[Any] = []
-                fingers: List[Any] = []
-                calibrated = False
-                hand_boxes: List[Tuple[int, int, int, int]] = []
-                proc_frame = work_frame
-
-                if self._engine is not None:
-                    use_fast_q = self._engine.hand_tracker.hand_backend in (
-                        "sheet",
-                        "sheet_v8",
-                        "hybrid",
-                    )
-                    (
-                        page,
-                        quality,
-                        page_corners_px,
-                        H_norm_to_px,
-                        H_cam_to_norm,
-                    ) = self._run_scaled_page_tracker(
-                        self._engine.page_tracker,
-                        work_frame,
-                        use_fast_quality=use_fast_q,
-                        with_quality=True,
-                    )
-                    raw_page_status = str(getattr(page, "status", "SEARCHING"))
-                    has_h = bool(page.has_homography) and (H_cam_to_norm is not None)
-
-                    # Paper-anchored White Balance using locked white keys or full-res homography
-                    # (keeps work_frame natural/original for PageTracker, MJPEG display, and raw_cam.mp4!)
-                    paper_bgr_cur = _estimate_paper_bgr(
-                        work_frame,
-                        keys_res=self._last_keys_res,
-                        H_norm_to_px=H_norm_to_px,
-                        hand_boxes=self._last_hand_boxes,
-                    )
-                    if paper_bgr_cur is not None:
-                        if self._paper_bgr_ema is None:
-                            self._paper_bgr_ema = paper_bgr_cur.copy()
+                    frame = self._read_next_frame()
+                    if frame is None:
+                        if self._capture_error is not None:
+                            now = time.monotonic()
+                            if pending_force_status or (now - last_placeholder_t > 0.5):
+                                placeholder = _make_placeholder_frame(
+                                    self._capture_error,
+                                    "Switch source to Demo Video in HUD or launch with --demo-recording",
+                                )
+                                self._encode_and_publish_mjpeg(placeholder)
+                                self._publish_error_status()
+                                last_placeholder_t = now
+                                pending_force_status = False
+                            time.sleep(0.05)
                         else:
-                            self._paper_bgr_ema = (
-                                0.22 * paper_bgr_cur + 0.78 * self._paper_bgr_ema
-                            ).astype(np.float32)
-                    if self._paper_bgr_ema is not None:
-                        proc_frame = _apply_paper_white_balance(work_frame, self._paper_bgr_ema)
-                    hand_quality = (
-                        self._fast_quality_fn(proc_frame)
-                        if (proc_frame is not work_frame and self._fast_quality_fn is not None)
-                        else quality
-                    )
+                            if pending_force_status:
+                                self._broadcast_idle_telemetry()
+                                pending_force_status = False
+                            time.sleep(0.004)
+                        continue
 
-                    allow_2of4_bypass = (
-                        raw_page_status in ("2/4", "HOLD")
-                        and has_h
-                        and (bool(getattr(page, "key_lock_active", False)) or self._last_keys_locked >= 16)
-                    )
-                    should_run_hands = has_h and (
-                        raw_page_status in ("4/4", "3/4", "LOCKED") or allow_2of4_bypass
-                    )
-
-                    if should_run_hands:
-                        # Overlap IndividualKeyTracker.update (CPU OpenCV) with HandPianoTracker.update
-                        ikt_fut = self._ikt_executor.submit(
-                            self._key_tracker.update,
-                            work_frame,
-                            H_norm_to_px,
-                            list(self._last_hand_boxes),
+                    # Cap oversized live camera feeds (e.g. 1080p/4K Continuity Camera) to 1280px wide
+                    if self._source_mode == "camera" and frame.shape[1] > 1280:
+                        ch, cw = frame.shape[:2]
+                        frame = cv2.resize(
+                            frame,
+                            (1280, max(1, int(round(ch * 1280.0 / float(cw))))),
+                            interpolation=cv2.INTER_AREA,
                         )
+
+                    force_status = pending_force_status
+                    pending_force_status = False
+
+                    now_t = time.monotonic()
+                    self._fps_times.append(now_t)
+                    if len(self._fps_times) >= 2:
+                        span = self._fps_times[-1] - self._fps_times[0]
+                        if span > 1e-3:
+                            self._current_fps = int(round((len(self._fps_times) - 1) / span))
+
+                    # 1. Optional dark mode boost + synthetic bend warp BEFORE tracking
+                    work_frame = frame
+                    if self._dark_mode_boost:
+                        work_frame = _apply_dark_mode_boost(work_frame)
+
+                    if self.bend_sim != "none" and self._apply_bend_fn is not None:
                         try:
-                            eff_page_status = (
-                                "3/4" if raw_page_status in ("2/4", "HOLD") else raw_page_status
+                            work_frame = self._apply_bend_fn(
+                                work_frame,
+                                self.bend_sim,
+                                strength=self.bend_strength,
                             )
-                            skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
-                                proc_frame,
-                                page_corners_px,
-                                H_cam_to_norm,
-                                quality=hand_quality,
-                                now=now_t,
-                                stateless=False,
-                                page_status=eff_page_status,
+                        except TypeError:
+                            work_frame = self._apply_bend_fn(work_frame, self.bend_sim)
+
+                    h_img, w_img = work_frame.shape[:2]
+
+                    # 2. Run scaled HACKA_2 PageTracker on unmodified work_frame, then paper-anchored WB
+                    # and overlapped IndividualKeyTracker + HandPianoTracker!
+                    skeletons: List[Any] = []
+                    fingers: List[Any] = []
+                    calibrated = False
+                    hand_boxes: List[Tuple[int, int, int, int]] = []
+                    proc_frame = work_frame
+
+                    if self._engine is not None:
+                        use_fast_q = self._engine.hand_tracker.hand_backend in (
+                            "sheet",
+                            "sheet_v8",
+                            "hybrid",
+                        )
+                        (
+                            page,
+                            quality,
+                            page_corners_px,
+                            H_norm_to_px,
+                            H_cam_to_norm,
+                        ) = self._run_scaled_page_tracker(
+                            self._engine.page_tracker,
+                            work_frame,
+                            use_fast_quality=use_fast_q,
+                            with_quality=True,
+                        )
+                        raw_page_status = str(getattr(page, "status", "SEARCHING"))
+                        has_h = bool(page.has_homography) and (H_cam_to_norm is not None)
+
+                        # Paper-anchored White Balance using locked white keys or full-res homography
+                        # (keeps work_frame natural/original for PageTracker, MJPEG display, and raw_cam.mp4!)
+                        paper_bgr_cur = _estimate_paper_bgr(
+                            work_frame,
+                            keys_res=self._last_keys_res,
+                            H_norm_to_px=H_norm_to_px,
+                            hand_boxes=self._last_hand_boxes,
+                        )
+                        if paper_bgr_cur is not None:
+                            if self._paper_bgr_ema is None:
+                                self._paper_bgr_ema = paper_bgr_cur.copy()
+                            else:
+                                self._paper_bgr_ema = (
+                                    0.22 * paper_bgr_cur + 0.78 * self._paper_bgr_ema
+                                ).astype(np.float32)
+                        if self._paper_bgr_ema is not None:
+                            proc_frame = _apply_paper_white_balance(work_frame, self._paper_bgr_ema)
+                        hand_quality = (
+                            self._fast_quality_fn(proc_frame)
+                            if (proc_frame is not work_frame and self._fast_quality_fn is not None)
+                            else quality
+                        )
+
+                        allow_2of4_bypass = (
+                            raw_page_status in ("2/4", "HOLD")
+                            and has_h
+                            and (bool(getattr(page, "key_lock_active", False)) or self._last_keys_locked >= 16)
+                        )
+                        should_run_hands = has_h and (
+                            raw_page_status in ("4/4", "3/4", "LOCKED") or allow_2of4_bypass
+                        )
+
+                        if should_run_hands:
+                            # Overlap IndividualKeyTracker.update (CPU OpenCV) with HandPianoTracker.update
+                            ikt_fut = None
+                            if not self._stop_event.is_set():
+                                try:
+                                    ikt_fut = self._ikt_executor.submit(
+                                        self._key_tracker.update,
+                                        work_frame,
+                                        H_norm_to_px,
+                                        list(self._last_hand_boxes),
+                                    )
+                                except RuntimeError:
+                                    ikt_fut = None
+                            try:
+                                eff_page_status = (
+                                    "3/4" if raw_page_status in ("2/4", "HOLD") else raw_page_status
+                                )
+                                skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
+                                    proc_frame,
+                                    page_corners_px,
+                                    H_cam_to_norm,
+                                    quality=hand_quality,
+                                    now=now_t,
+                                    stateless=False,
+                                    page_status=eff_page_status,
+                                )
+                                if self._engine.calibration_session.is_active:
+                                    cal_status = self._engine.calibration_session.step(
+                                        fingers, H_cam_to_norm, now=now_t
+                                    )
+                                else:
+                                    cal_status = self._engine.calibration_session.status()
+                                hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
+                            finally:
+                                if ikt_fut is not None:
+                                    keys_res = ikt_fut.result()
+                                else:
+                                    keys_res = self._key_tracker.update(
+                                        work_frame, H_norm_to_px, list(self._last_hand_boxes)
+                                    )
+                        else:
+                            hold_boxes = (
+                                list(self._last_hand_boxes)
+                                if raw_page_status in ("2/4", "HOLD")
+                                else []
                             )
-                            if self._engine.calibration_session.is_active:
-                                cal_status = self._engine.calibration_session.step(
-                                    fingers, H_cam_to_norm, now=now_t
+                            keys_res = self._key_tracker.update(work_frame, H_norm_to_px, hold_boxes)
+                            # Second-chance 2/4 or HOLD recovery if IndividualKeyTracker just locked >= 16 keys
+                            if raw_page_status in ("2/4", "HOLD") and has_h and keys_res.keys_locked >= 16:
+                                skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
+                                    proc_frame,
+                                    page_corners_px,
+                                    H_cam_to_norm,
+                                    quality=hand_quality,
+                                    now=now_t,
+                                    stateless=False,
+                                    page_status="3/4",
+                                )
+                                if self._engine.calibration_session.is_active:
+                                    cal_status = self._engine.calibration_session.step(
+                                        fingers, H_cam_to_norm, now=now_t
+                                    )
+                                else:
+                                    cal_status = self._engine.calibration_session.status()
+                                hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
+                            else:
+                                self._engine.hand_tracker.reset_hands()
+                                cal_status = self._engine.calibration_session.status()
+
+                        if cal_status is not None:
+                            calibrated = bool(
+                                getattr(cal_status, "state", "") == "DONE"
+                                or getattr(self._engine.litert_detector, "is_calibrated", False)
+                            )
+                        else:
+                            calibrated = bool(page.has_homography)
+                    else:
+                        (
+                            page,
+                            _quality,
+                            _page_corners_px,
+                            H_norm_to_px,
+                            _H_cam_to_norm,
+                        ) = self._run_scaled_page_tracker(
+                            self._page_tracker,
+                            work_frame,
+                            use_fast_quality=False,
+                            with_quality=False,
+                        )
+                        raw_page_status = str(getattr(page, "status", "SEARCHING"))
+                        calibrated = bool(page.has_homography)
+                        keys_res = self._key_tracker.update(work_frame, H_norm_to_px, [])
+
+                    self._last_keys_res = keys_res
+                    self._last_hand_boxes = hand_boxes
+                    self._last_keys_locked = int(keys_res.keys_locked)
+
+                    # 4. Map fingertips via IndividualKeyTracker (exact bent-key polygons!) + BentContactShadowDetector
+                    suppress_new = (raw_page_status == "HOLD") and (keys_res.keys_locked < 16)
+                    active_fingers_payload: List[Dict[str, Any]] = []
+                    recording_fingers: List[Dict[str, Any]] = []
+                    seen_finger_ids: Set[int] = set()
+                    active_midis: Set[int] = set()
+                    frame_shadow_latencies: List[float] = []
+                    sheet_is_bent = bool(keys_res.is_bent)
+
+                    for idx, f in enumerate(fingers):
+                        fid = _finger_numeric_id(f, idx)
+                        seen_finger_ids.add(fid)
+
+                        tip_px = getattr(f, "tip_px", None)
+                        tx = float(tip_px[0]) if tip_px is not None else 0.0
+                        ty = float(tip_px[1]) if tip_px is not None else 0.0
+                        x_norm = _clamp01(tx / max(1.0, float(w_img)))
+                        y_norm = _clamp01(ty / max(1.0, float(h_img)))
+
+                        indiv_hit = self._key_tracker.map_point_px(tx, ty, keys_res)
+                        midi_val: Optional[int] = None
+                        if indiv_hit is not None:
+                            midi_val = int(indiv_hit.midi)
+                        elif getattr(f, "hit", None) is not None and (
+                            not sheet_is_bent or keys_res.keys_locked < 16
+                        ):
+                            midi_val = int(f.hit.key.midi)
+
+                        matched_key = keys_res.keys_by_midi.get(midi_val) if midi_val is not None else None
+                        key_quad_px = matched_key.quad_px if matched_key is not None else None
+                        dip_px = _find_dip_px(f, skeletons, (tx, ty))
+                        raw_scale = getattr(f, "s_finger_px", 0.0)
+                        finger_scale_px = float(raw_scale) if raw_scale and float(raw_scale) > 4.0 else None
+
+                        shadow_pred = None
+                        if self._shadow_detector is not None:
+                            try:
+                                shadow_pred = self._shadow_detector.predict(
+                                    proc_frame,
+                                    (tx, ty),
+                                    dip_px=dip_px,
+                                    key_quad_px=key_quad_px,
+                                    finger_scale_px=finger_scale_px,
+                                )
+                                if math.isfinite(float(shadow_pred.latency_ms)):
+                                    frame_shadow_latencies.append(float(shadow_pred.latency_ms))
+                            except Exception:
+                                shadow_pred = None
+
+                        shadow_valid = shadow_pred is not None and math.isfinite(float(shadow_pred.prob))
+                        shadow_prob = _clamp01(float(shadow_pred.prob)) if shadow_valid else 0.0
+
+                        tip_uv = getattr(f, "tip_uv", None)
+                        if tip_uv is not None:
+                            u_val = _clamp01(float(tip_uv[0]))
+                            v_val = _clamp01(float(tip_uv[1]))
+                        else:
+                            u_val = x_norm
+                            v_val = y_norm
+
+                        h2_pressed = bool(getattr(f, "is_pressed", False))
+                        was_pressed = self._finger_prev_pressed.get(fid, False)
+
+                        if midi_val is None:
+                            is_pressed = False
+                        elif self.contact_mode == "hacka2" or not shadow_valid:
+                            is_pressed = h2_pressed
+                        elif self.contact_mode == "shadow":
+                            is_dark_k = bool(
+                                getattr(
+                                    shadow_pred,
+                                    "is_dark_key",
+                                    matched_key.is_black if matched_key is not None else False,
+                                )
+                            )
+                            th = _resolve_shadow_threshold(self._shadow_detector, shadow_pred, is_dark_k)
+                            rel_th = max(0.15, th - 0.12)
+                            is_pressed = shadow_prob >= rel_th if was_pressed else shadow_prob >= th
+                        else:
+                            # Non-veto complementary hybrid fusion:
+                            # Confident HACKA_2 presses are NEVER unilaterally vetoed by ShadowNet;
+                            # ShadowNet complements & rescues bent-paper presses cleanly.
+                            is_dark_k = bool(
+                                getattr(
+                                    shadow_pred,
+                                    "is_dark_key",
+                                    matched_key.is_black if matched_key is not None else False,
+                                )
+                            )
+                            th = _resolve_shadow_threshold(self._shadow_detector, shadow_pred, is_dark_k)
+                            s_norm = _normalize_shadow_prob(shadow_prob, th)
+                            raw_h2_conf = getattr(f, "press_confidence", None)
+                            if raw_h2_conf is None:
+                                h2_conf = 0.85 if h2_pressed else 0.15
+                            else:
+                                h2_conf = _clamp01(float(raw_h2_conf))
+                                if h2_pressed:
+                                    h2_conf = max(h2_conf, 0.58)
+                            w_shadow = 0.55 if sheet_is_bent else 0.38
+                            fused = w_shadow * s_norm + (1.0 - w_shadow) * h2_conf
+                            strong_shadow_press = (
+                                shadow_prob >= min(0.92, max(0.62, th + 0.18))
+                            ) or (s_norm >= 0.80)
+                            if was_pressed:
+                                is_pressed = (
+                                    (h2_pressed and h2_conf >= 0.45)
+                                    or (fused >= 0.42)
+                                    or (shadow_prob >= min(0.84, max(0.48, th + 0.08)))
+                                    or (s_norm >= 0.62)
                                 )
                             else:
-                                cal_status = self._engine.calibration_session.status()
-                            hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
-                        finally:
-                            keys_res = ikt_fut.result()
-                    else:
-                        keys_res = self._key_tracker.update(work_frame, H_norm_to_px, [])
-                        # Second-chance 2/4 or HOLD recovery if IndividualKeyTracker just locked >= 16 keys
-                        if raw_page_status in ("2/4", "HOLD") and has_h and keys_res.keys_locked >= 16:
-                            skeletons, fingers, _stale_released = self._engine.hand_tracker.update(
-                                proc_frame,
-                                page_corners_px,
-                                H_cam_to_norm,
-                                quality=hand_quality,
-                                now=now_t,
-                                stateless=False,
-                                page_status="3/4",
-                            )
-                            hand_boxes = _extract_hand_boxes(skeletons, fingers, w_img, h_img)
-                        else:
-                            self._engine.hand_tracker.reset_hands()
-                        cal_status = self._engine.calibration_session.status()
+                                is_pressed = (
+                                    (h2_pressed and h2_conf >= 0.52)
+                                    or (fused >= 0.56)
+                                    or strong_shadow_press
+                                )
 
-                    if cal_status is not None:
-                        calibrated = bool(
-                            getattr(cal_status, "state", "") == "DONE"
-                            or getattr(self._engine.litert_detector, "is_calibrated", False)
+                        hand_str = (
+                            "left" if str(getattr(f, "hand_label", "Right")).lower().startswith("l") else "right"
                         )
-                    else:
-                        calibrated = bool(page.has_homography)
-                else:
-                    (
-                        page,
-                        _quality,
-                        _page_corners_px,
-                        H_norm_to_px,
-                        _H_cam_to_norm,
-                    ) = self._run_scaled_page_tracker(
-                        self._page_tracker,
-                        work_frame,
-                        use_fast_quality=False,
-                        with_quality=False,
-                    )
-                    raw_page_status = str(getattr(page, "status", "SEARCHING"))
-                    calibrated = bool(page.has_homography)
-                    keys_res = self._key_tracker.update(work_frame, H_norm_to_px, [])
+                        vel = float(getattr(f, "velocity", 0.0) or getattr(f, "press_velocity", 0.78) or 0.78)
 
-                self._last_keys_res = keys_res
-                self._last_hand_boxes = hand_boxes
-                self._last_keys_locked = int(keys_res.keys_locked)
-
-                # 4. Map fingertips via IndividualKeyTracker (exact bent-key polygons!) + BentContactShadowDetector
-                suppress_new = (raw_page_status == "HOLD") and (keys_res.keys_locked < 16)
-                active_fingers_payload: List[Dict[str, Any]] = []
-                recording_fingers: List[Dict[str, Any]] = []
-                seen_finger_ids: Set[int] = set()
-                active_midis: Set[int] = set()
-                frame_shadow_latencies: List[float] = []
-                sheet_is_bent = bool(keys_res.is_bent)
-
-                for idx, f in enumerate(fingers):
-                    fid = _finger_numeric_id(f, idx)
-                    seen_finger_ids.add(fid)
-
-                    tip_px = getattr(f, "tip_px", None)
-                    tx = float(tip_px[0]) if tip_px is not None else 0.0
-                    ty = float(tip_px[1]) if tip_px is not None else 0.0
-                    x_norm = _clamp01(tx / max(1.0, float(w_img)))
-                    y_norm = _clamp01(ty / max(1.0, float(h_img)))
-
-                    indiv_hit = self._key_tracker.map_point_px(tx, ty, keys_res)
-                    midi_val: Optional[int] = None
-                    if indiv_hit is not None:
-                        midi_val = int(indiv_hit.midi)
-                    elif getattr(f, "hit", None) is not None:
-                        midi_val = int(f.hit.key.midi)
-
-                    matched_key = keys_res.keys_by_midi.get(midi_val) if midi_val is not None else None
-                    key_quad_px = matched_key.quad_px if matched_key is not None else None
-                    dip_px = _find_dip_px(f, skeletons, (tx, ty))
-                    raw_scale = getattr(f, "s_finger_px", 0.0)
-                    finger_scale_px = float(raw_scale) if raw_scale and float(raw_scale) > 4.0 else None
-
-                    shadow_pred = None
-                    if self._shadow_detector is not None:
-                        try:
-                            shadow_pred = self._shadow_detector.predict(
-                                proc_frame,
-                                (tx, ty),
-                                dip_px=dip_px,
-                                key_quad_px=key_quad_px,
-                                finger_scale_px=finger_scale_px,
-                            )
-                            frame_shadow_latencies.append(float(shadow_pred.latency_ms))
-                        except Exception:
-                            shadow_pred = None
-
-                    tip_uv = getattr(f, "tip_uv", None)
-                    if tip_uv is not None:
-                        u_val = _clamp01(float(tip_uv[0]))
-                        v_val = _clamp01(float(tip_uv[1]))
-                    else:
-                        u_val = x_norm
-                        v_val = y_norm
-
-                    h2_pressed = bool(getattr(f, "is_pressed", False))
-                    was_pressed = self._finger_prev_pressed.get(fid, False)
-
-                    if midi_val is None:
-                        is_pressed = False
-                    elif self.contact_mode == "hacka2" or shadow_pred is None:
-                        is_pressed = h2_pressed
-                    elif self.contact_mode == "shadow":
-                        th = float(getattr(self._shadow_detector, "threshold", 0.38))
-                        rel_th = max(0.18, th - 0.12)
-                        is_pressed = (
-                            shadow_pred.prob >= rel_th if was_pressed else shadow_pred.prob >= th
+                        prev_midi = self._finger_active_midi.get(fid)
+                        self._finger_prev_pressed[fid] = bool(
+                            is_pressed and (not suppress_new or prev_midi is not None)
                         )
-                    else:
-                        # Non-veto complementary hybrid fusion:
-                        # Confident HACKA_2 presses are NEVER unilaterally vetoed by ShadowNet;
-                        # ShadowNet complements & rescues bent-paper presses cleanly.
-                        th = float(getattr(self._shadow_detector, "threshold", 0.38))
-                        s_norm = _normalize_shadow_prob(shadow_pred.prob, th)
-                        raw_h2_conf = getattr(f, "press_confidence", None)
-                        if raw_h2_conf is None:
-                            h2_conf = 0.85 if h2_pressed else 0.15
+                        if is_pressed and midi_val is not None:
+                            active_midis.add(midi_val)
+                            if prev_midi is None:
+                                if not suppress_new:
+                                    self._finger_active_midi[fid] = midi_val
+                                    self._emit_note_on(midi_val, vel, hand_str, fid)
+                            elif prev_midi != midi_val:
+                                self._emit_note_off(prev_midi, fid)
+                                if not suppress_new:
+                                    self._finger_active_midi[fid] = midi_val
+                                    self._emit_note_on(midi_val, vel, hand_str, fid)
+                                else:
+                                    self._finger_active_midi.pop(fid, None)
                         else:
-                            h2_conf = _clamp01(float(raw_h2_conf))
-                            if h2_pressed:
-                                h2_conf = max(h2_conf, 0.58)
-                        w_shadow = 0.55 if sheet_is_bent else 0.38
-                        fused = w_shadow * s_norm + (1.0 - w_shadow) * h2_conf
-                        strong_shadow_press = shadow_pred.prob >= max(0.62, th * 1.6)
-                        if was_pressed:
-                            is_pressed = (
-                                (h2_pressed and h2_conf >= 0.45)
-                                or (fused >= 0.42)
-                                or (shadow_pred.prob >= max(0.48, th * 1.25))
-                            )
-                        else:
-                            is_pressed = (
-                                (h2_pressed and h2_conf >= 0.52)
-                                or (fused >= 0.56)
-                                or strong_shadow_press
-                            )
-
-                    self._finger_prev_pressed[fid] = is_pressed
-                    hand_str = (
-                        "left" if str(getattr(f, "hand_label", "Right")).lower().startswith("l") else "right"
-                    )
-                    vel = float(getattr(f, "velocity", 0.0) or getattr(f, "press_velocity", 0.78) or 0.78)
-
-                    prev_midi = self._finger_active_midi.get(fid)
-                    if is_pressed and midi_val is not None:
-                        active_midis.add(midi_val)
-                        if prev_midi is None:
-                            if not suppress_new:
-                                self._finger_active_midi[fid] = midi_val
-                                self._emit_note_on(midi_val, vel, hand_str, fid)
-                        elif prev_midi != midi_val:
-                            self._emit_note_off(prev_midi, fid)
-                            if not suppress_new:
-                                self._finger_active_midi[fid] = midi_val
-                                self._emit_note_on(midi_val, vel, hand_str, fid)
-                            else:
+                            if prev_midi is not None:
+                                self._emit_note_off(prev_midi, fid)
                                 self._finger_active_midi.pop(fid, None)
-                    else:
-                        if prev_midi is not None:
-                            self._emit_note_off(prev_midi, fid)
-                            self._finger_active_midi.pop(fid, None)
 
-                    finger_entry: Dict[str, Any] = {
-                        "id": fid,
-                        "u": round(u_val, 4),
-                        "v": round(v_val, 4),
-                        "xNorm": round(x_norm, 4),
-                        "yNorm": round(y_norm, 4),
-                        "pressed": is_pressed,
-                    }
-                    rec_finger: Dict[str, Any] = {
-                        "id": fid,
-                        "tip_px": [round(tx, 1), round(ty, 1)],
-                        "pressed": is_pressed,
-                        "midi": midi_val,
-                        "shadow_prob": (
-                            round(float(shadow_pred.prob), 3) if shadow_pred is not None else None
-                        ),
-                        "shadow_intensity": (
-                            round(float(shadow_pred.shadow_intensity), 3)
-                            if shadow_pred is not None
+                        sh_int = (
+                            _clamp01(float(shadow_pred.shadow_intensity))
+                            if shadow_pred is not None and math.isfinite(float(shadow_pred.shadow_intensity))
                             else None
-                        ),
-                    }
-                    if midi_val is not None:
-                        finger_entry["midi"] = midi_val
-                    if shadow_pred is not None:
-                        finger_entry["shadowProb"] = round(float(shadow_pred.prob), 3)
-                        finger_entry["shadowIntensity"] = round(float(shadow_pred.shadow_intensity), 3)
-                    active_fingers_payload.append(finger_entry)
-                    recording_fingers.append(rec_finger)
-
-                if frame_shadow_latencies:
-                    mean_lat = float(sum(frame_shadow_latencies)) / float(len(frame_shadow_latencies))
-                    if self._shadow_latency_ms <= 0.0:
-                        self._shadow_latency_ms = mean_lat
-                    else:
-                        self._shadow_latency_ms = 0.35 * mean_lat + 0.65 * self._shadow_latency_ms
-
-                # Release any finger that disappeared from view this frame
-                for fid in list(self._finger_prev_pressed.keys()):
-                    if fid not in seen_finger_ids:
-                        self._finger_prev_pressed.pop(fid, None)
-                for fid in list(self._finger_active_midi.keys()):
-                    if fid not in seen_finger_ids:
-                        old_midi = self._finger_active_midi.pop(fid)
-                        self._emit_note_off(old_midi, fid)
-
-                # 5. Derive unified UI lock state
-                page_status = str(getattr(page, "status", "SEARCHING"))
-                if page_status in ("LOCKED", "4/4", "3/4") or (
-                    keys_res.keys_locked >= 12 and keys_res.source_mode != "held"
-                ):
-                    ui_state = "LOCKED"
-                elif page_status in ("2/4", "HOLD") or keys_res.source_mode == "held":
-                    ui_state = "HOLD"
-                else:
-                    ui_state = "SEARCHING"
-
-                dots_visible = int(getattr(page, "visible_count", 0))
-                bend_rms = round(float(keys_res.bend_rms_px), 2)
-                bend_max = round(float(keys_res.bend_max_px), 2)
-                is_bent = bool(keys_res.is_bent)
-                keys_locked = int(keys_res.keys_locked)
-                total_keys = int(keys_res.total_keys)
-                shadow_lat = round(float(self._shadow_latency_ms), 2)
-
-                # 6. Enqueue non-blocking dual-stream MP4 + events.jsonl write if recording is active
-                if self._recorder.is_active:
-                    self._recorder.write_frame(
-                        work_frame,
-                        keys_res,
-                        active_midis,
-                        recording_fingers,
-                        ui_state=ui_state,
-                        fps=self._current_fps,
-                        shadow_model_loaded=self._shadow_model_loaded,
-                        shadow_latency_ms=shadow_lat,
-                        event_record={
-                            "page_status": ui_state,
-                            "rawPageStatus": raw_page_status,
-                            "keys_locked": keys_locked,
-                            "bend_max_px": bend_max,
-                            "is_bent": is_bent,
-                            "active_midis": sorted(active_midis),
-                            "fingers": recording_fingers,
-                        },
-                    )
-
-                # 7. Encode & publish MJPEG frame
-                if self.draw_overlay and hasattr(self._key_tracker, "draw_overlay"):
-                    vis_frame = self._key_tracker.draw_overlay(
-                        work_frame.copy(),
-                        keys_res,
-                        active_midis=active_midis,
-                    )
-                else:
-                    vis_frame = work_frame
-                self._encode_and_publish_mjpeg(vis_frame)
-
-                # 8. Update /health telemetry on every frame
-                rec_tel = self._recorder.telemetry()
-                health_snap = {
-                    "ok": True,
-                    "fps": self._current_fps,
-                    "state": ui_state,
-                    "rawPageStatus": raw_page_status,
-                    "dotsVisible": dots_visible,
-                    "keysLocked": keys_locked,
-                    "totalKeys": total_keys,
-                    "bendRmsPx": bend_rms,
-                    "bendMaxPx": bend_max,
-                    "isBent": is_bent,
-                    "sourceMode": self._source_mode,
-                    "bendSim": self.bend_sim,
-                    "calibrated": calibrated,
-                    "darkModeBoost": self._dark_mode_boost,
-                    "contactMode": self.contact_mode,
-                    "statusHz": self._status_hz_effective,
-                    "localizeWidth": self.localize_width,
-                    "shadowModel": self._shadow_model_name,
-                    "shadowModelLoaded": self._shadow_model_loaded,
-                    "shadowLatencyMs": shadow_lat,
-                    "trackerMode": str(getattr(keys_res, "source_mode", "")),
-                    "processingMs": round(float(getattr(keys_res, "processing_ms", 0.0)), 2),
-                    **rec_tel,
-                }
-                with self._health_lock:
-                    self._health = health_snap
-                self.transport.update_health(health_snap)
-
-                # 9. Broadcast throttled status JSON (30-60 Hz)
-                if force_status or (now_t - self._last_status_sent_t) >= self.status_interval:
-                    keys_payload = [
-                        {
-                            "midi": int(k.midi),
-                            "noteName": str(k.note_name),
-                            "isBlack": bool(k.is_black),
-                            "quadNorm": [
-                                [round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in k.quad_norm
-                            ],
-                            "confidence": round(float(k.confidence), 3),
-                            "occluded": bool(k.occluded),
-                            "deviationPx": round(float(k.deviation_px), 2),
+                        )
+                        finger_entry: Dict[str, Any] = {
+                            "id": fid,
+                            "u": round(u_val, 4),
+                            "v": round(v_val, 4),
+                            "xNorm": round(x_norm, 4),
+                            "yNorm": round(y_norm, 4),
+                            "pressed": is_pressed,
                         }
-                        for k in keys_res.keys
-                    ]
+                        rec_finger: Dict[str, Any] = {
+                            "id": fid,
+                            "tip_px": [round(tx, 1), round(ty, 1)],
+                            "pressed": is_pressed,
+                            "midi": midi_val,
+                            "shadow_prob": round(shadow_prob, 3) if shadow_valid else None,
+                            "shadow_intensity": round(sh_int, 3) if sh_int is not None else None,
+                        }
+                        if midi_val is not None:
+                            finger_entry["midi"] = midi_val
+                        if shadow_valid:
+                            finger_entry["shadowProb"] = round(shadow_prob, 3)
+                            if sh_int is not None:
+                                finger_entry["shadowIntensity"] = round(sh_int, 3)
+                        active_fingers_payload.append(finger_entry)
+                        recording_fingers.append(rec_finger)
 
-                    status_msg = {
-                        "type": "status",
+                    if frame_shadow_latencies:
+                        mean_lat = float(sum(frame_shadow_latencies)) / float(len(frame_shadow_latencies))
+                        if self._shadow_latency_ms <= 0.0:
+                            self._shadow_latency_ms = mean_lat
+                        else:
+                            self._shadow_latency_ms = 0.35 * mean_lat + 0.65 * self._shadow_latency_ms
+
+                    # Release any finger that disappeared from view this frame
+                    for fid in list(self._finger_prev_pressed.keys()):
+                        if fid not in seen_finger_ids:
+                            self._finger_prev_pressed.pop(fid, None)
+                    for fid in list(self._finger_active_midi.keys()):
+                        if fid not in seen_finger_ids:
+                            old_midi = self._finger_active_midi.pop(fid)
+                            self._emit_note_off(old_midi, fid)
+
+                    # 5. Derive unified UI lock state
+                    page_status = str(getattr(page, "status", "SEARCHING"))
+                    if page_status in ("LOCKED", "4/4", "3/4") or (
+                        keys_res.keys_locked >= 12 and keys_res.source_mode != "held"
+                    ):
+                        ui_state = "LOCKED"
+                    elif page_status in ("2/4", "HOLD") or keys_res.source_mode == "held":
+                        ui_state = "HOLD"
+                    else:
+                        ui_state = "SEARCHING"
+
+                    dots_visible = int(getattr(page, "visible_count", 0))
+                    bend_rms = round(float(keys_res.bend_rms_px), 2)
+                    bend_max = round(float(keys_res.bend_max_px), 2)
+                    is_bent = bool(keys_res.is_bent)
+                    keys_locked = int(keys_res.keys_locked)
+                    total_keys = int(keys_res.total_keys)
+                    shadow_lat = round(float(self._shadow_latency_ms), 2)
+
+                    # 6. Enqueue non-blocking dual-stream MP4 + events.jsonl write if recording is active
+                    if self._recorder.is_active:
+                        self._recorder.write_frame(
+                            work_frame,
+                            keys_res,
+                            active_midis,
+                            recording_fingers,
+                            ui_state=ui_state,
+                            fps=self._current_fps,
+                            shadow_model_loaded=self._shadow_model_loaded,
+                            shadow_latency_ms=shadow_lat,
+                            event_record={
+                                "page_status": ui_state,
+                                "rawPageStatus": raw_page_status,
+                                "keys_locked": keys_locked,
+                                "bend_max_px": bend_max,
+                                "is_bent": is_bent,
+                                "active_midis": sorted(active_midis),
+                                "fingers": recording_fingers,
+                            },
+                        )
+
+                    # 7. Encode & publish MJPEG frame
+                    if self.draw_overlay and hasattr(self._key_tracker, "draw_overlay"):
+                        vis_frame = self._key_tracker.draw_overlay(
+                            work_frame.copy(),
+                            keys_res,
+                            active_midis=active_midis,
+                        )
+                    else:
+                        vis_frame = work_frame
+                    self._encode_and_publish_mjpeg(vis_frame)
+
+                    # 8. Update /health telemetry on every frame
+                    rec_tel = self._recorder.telemetry()
+                    health_snap = {
+                        "ok": True,
+                        "fps": self._current_fps,
                         "state": ui_state,
                         "rawPageStatus": raw_page_status,
-                        "fps": self._current_fps,
                         "dotsVisible": dots_visible,
                         "keysLocked": keys_locked,
                         "totalKeys": total_keys,
                         "bendRmsPx": bend_rms,
                         "bendMaxPx": bend_max,
                         "isBent": is_bent,
-                        "calibrated": calibrated,
-                        "darkModeBoost": self._dark_mode_boost,
-                        "videoUrl": self.video_url,
                         "sourceMode": self._source_mode,
                         "bendSim": self.bend_sim,
+                        "calibrated": calibrated,
+                        "darkModeBoost": self._dark_mode_boost,
+                        "contactMode": self.contact_mode,
                         "statusHz": self._status_hz_effective,
                         "localizeWidth": self.localize_width,
                         "shadowModel": self._shadow_model_name,
                         "shadowModelLoaded": self._shadow_model_loaded,
                         "shadowLatencyMs": shadow_lat,
+                        "trackerMode": str(getattr(keys_res, "source_mode", "")),
+                        "processingMs": round(float(getattr(keys_res, "processing_ms", 0.0)), 2),
                         **rec_tel,
-                        "activeFingers": active_fingers_payload,
-                        "keys": keys_payload,
                     }
-                    self._last_status_msg = status_msg
-                    self.transport.broadcast_json_threadsafe(
-                        status_msg,
-                        droppable=True,
-                        cache_as_status=True,
-                    )
-                    self._last_status_sent_t = now_t
+                    with self._health_lock:
+                        self._health = health_snap
+                    self.transport.update_health(health_snap)
+
+                    # 9. Broadcast throttled status JSON (30-60 Hz)
+                    if force_status or (now_t - self._last_status_sent_t) >= self.status_interval:
+                        keys_payload = [
+                            {
+                                "midi": int(k.midi),
+                                "noteName": str(k.note_name),
+                                "isBlack": bool(k.is_black),
+                                "quadNorm": [
+                                    [round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in k.quad_norm
+                                ],
+                                "confidence": round(float(k.confidence), 3),
+                                "occluded": bool(k.occluded),
+                                "deviationPx": round(float(k.deviation_px), 2),
+                            }
+                            for k in keys_res.keys
+                        ]
+
+                        status_msg = {
+                            "type": "status",
+                            "state": ui_state,
+                            "rawPageStatus": raw_page_status,
+                            "fps": self._current_fps,
+                            "dotsVisible": dots_visible,
+                            "keysLocked": keys_locked,
+                            "totalKeys": total_keys,
+                            "bendRmsPx": bend_rms,
+                            "bendMaxPx": bend_max,
+                            "isBent": is_bent,
+                            "calibrated": calibrated,
+                            "darkModeBoost": self._dark_mode_boost,
+                            "videoUrl": self.video_url,
+                            "sourceMode": self._source_mode,
+                            "bendSim": self.bend_sim,
+                            "statusHz": self._status_hz_effective,
+                            "localizeWidth": self.localize_width,
+                            "shadowModel": self._shadow_model_name,
+                            "shadowModelLoaded": self._shadow_model_loaded,
+                            "shadowLatencyMs": shadow_lat,
+                            **rec_tel,
+                            "activeFingers": active_fingers_payload,
+                            "keys": keys_payload,
+                        }
+                        self._last_status_msg = status_msg
+                        self.transport.broadcast_json_threadsafe(
+                            status_msg,
+                            droppable=True,
+                            cache_as_status=True,
+                        )
+                        self._last_status_sent_t = now_t
+                except Exception as exc:
+                    print(f"[piano_ws_server] Frame processing error: {exc}")
+                    time.sleep(0.01)
         finally:
+            self._release_all_active_notes()
             self._recorder.stop()
+            self._release_capture()
 
     def _publish_error_status(self) -> None:
         shadow_lat = round(float(self._shadow_latency_ms), 2)

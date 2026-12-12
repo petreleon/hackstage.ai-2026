@@ -10,6 +10,7 @@ import {
   invert3x3,
   mul3x3,
   warpPerspectiveRgbFloat01,
+  type Mat3,
 } from './homography';
 import {
   BentContactShadowBrowser,
@@ -17,8 +18,14 @@ import {
   ensureLiteRtLoaded,
 } from './litertModels';
 import {
+  BLACK_TO_WHITE_H_RATIO,
   ClientIndividualKeyTracker,
   ClientPageTracker,
+  NUM_WHITE_KEYS,
+  PIANO_U0,
+  PIANO_U1,
+  PIANO_V0,
+  PIANO_V1,
   type ClientKeysResult,
 } from './pageAndKeyTracker';
 
@@ -54,6 +61,12 @@ interface SlotContactState {
   pressed: boolean;
   midi: number | null;
   lastSeenMs: number;
+  emaProb: number;
+  prevTipUv: { u: number; v: number } | null;
+  prevTipMs: number;
+  speedKwPerSec: number;
+  onsetFrames: number;
+  releaseFrames: number;
 }
 
 const RECT_W = 256;
@@ -67,6 +80,16 @@ const TARGET_FRAME_INTERVAL_MS = 32; // ~30 Hz inference loop
 const SLOT_RELEASE_GRACE_MS = 120;
 const HYSTERESIS_BAND = 0.14;
 
+const WHITE_W_U = (PIANO_U1 - PIANO_U0) / NUM_WHITE_KEYS;
+const WHITE_W_V = 16.8 / 178.0;
+const BLACK_V1 = PIANO_V0 + (PIANO_V1 - PIANO_V0) * BLACK_TO_WHITE_H_RATIO;
+const WB_MAX_SAMPLES = 2048;
+
+const WHITE_INDEX_BY_MIDI = new Map<number, number>([
+  [53, 0], [55, 1], [57, 2], [59, 3], [60, 4], [62, 5], [64, 6], [65, 7],
+  [67, 8], [69, 9], [71, 10], [72, 11], [74, 12], [76, 13], [77, 14],
+]);
+
 const S_RECT_TO_NORM = (() => {
   const sNormToRect = buildRectificationMatrix(
     RECT_U_MIN,
@@ -79,8 +102,24 @@ const S_RECT_TO_NORM = (() => {
   return invert3x3(sNormToRect);
 })();
 
+function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
 function clamp01(v: number): number {
-  return Math.max(0, Math.min(1, v));
+  if (!Number.isFinite(v)) return 0;
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function quantileF32(buf: Float32Array, len: number, q: number, scratch: Float32Array): number {
+  if (len <= 0) return 0;
+  const n = Math.min(len, scratch.length);
+  for (let i = 0; i < n; i++) scratch[i] = buf[i];
+  const view = scratch.subarray(0, n);
+  view.sort();
+  const idx = Math.min(n - 1, Math.max(0, Math.round(q * (n - 1))));
+  return view[idx];
 }
 
 function formatRecTimestamp(): string {
@@ -120,6 +159,16 @@ export class BrowserPianoEngine {
   private workCanvas: HTMLCanvasElement | null = null;
   private workCtx: CanvasRenderingContext2D | null = null;
   private rectRgbBuf = new Float32Array(RECT_W * RECT_H * 3);
+  private paperWbGains: [number, number, number] | null = null;
+  private wbR = new Float32Array(WB_MAX_SAMPLES);
+  private wbG = new Float32Array(WB_MAX_SAMPLES);
+  private wbB = new Float32Array(WB_MAX_SAMPLES);
+  private wbLuma = new Float32Array(WB_MAX_SAMPLES);
+  private wbSat = new Float32Array(WB_MAX_SAMPLES);
+  private wbLowR = new Float32Array(WB_MAX_SAMPLES);
+  private wbLowG = new Float32Array(WB_MAX_SAMPLES);
+  private wbLowB = new Float32Array(WB_MAX_SAMPLES);
+  private wbSortScratch = new Float32Array(WB_MAX_SAMPLES);
 
   private videoEl: HTMLVideoElement | null = null;
   private hiddenTestVideoEl: HTMLVideoElement | null = null;
@@ -418,6 +467,7 @@ export class BrowserPianoEngine {
 
   public resetKeys(): void {
     this.releaseAllActiveSlots();
+    this.paperWbGains = null;
     this.pageTracker.reset();
     this.keyTracker.reset();
     this.fingerNet?.reset();
@@ -608,6 +658,7 @@ export class BrowserPianoEngine {
     this.pageTracker.reset();
     this.keyTracker.reset();
     this.fingerNet?.reset();
+    this.paperWbGains = null;
     this.releaseAllActiveSlots();
 
     this.emitStatus(
@@ -677,26 +728,25 @@ export class BrowserPianoEngine {
       let shadowCount = 0;
       const seenSlots = new Set<number>();
 
+      const activeHNormToCam: Mat3 | null =
+        page.H_normToCam ?? (keysRes.keysLocked >= 16 ? keysRes.H_normToCam ?? null : null);
+
       const canRunAi =
         Boolean(this.fingerNet && this.shadowNet && S_RECT_TO_NORM) &&
-        page.hasHomography &&
-        page.H_camToNorm !== null &&
-        page.H_normToCam !== null &&
+        activeHNormToCam !== null &&
         (page.status !== 'SEARCHING' || keysRes.keysLocked >= 16);
 
-      if (canRunAi && page.H_normToCam && this.fingerNet && this.shadowNet && S_RECT_TO_NORM) {
-        const H_dstToSrc = mul3x3(page.H_normToCam, S_RECT_TO_NORM);
+      if (canRunAi && activeHNormToCam && this.fingerNet && this.shadowNet && S_RECT_TO_NORM) {
+        const H_dstToSrc = mul3x3(activeHNormToCam, S_RECT_TO_NORM);
         warpPerspectiveRgbFloat01(rgba, w, h, H_dstToSrc, RECT_W, RECT_H, this.rectRgbBuf);
+        this.applyPaperWhiteBalanceToRectRgb(this.rectRgbBuf, keysRes);
 
         const detections = await this.fingerNet.predictFromRectifiedRgb(
           this.rectRgbBuf,
-          page.H_normToCam
+          activeHNormToCam
         );
 
         if (!this.running || this.disposed || token !== this.runToken) return;
-
-        const pressThresh = this.shadowNet.threshold || 0.5;
-        const releaseThresh = Math.max(0.15, pressThresh - HYSTERESIS_BAND);
 
         for (const det of detections) {
           seenSlots.add(det.slotId);
@@ -724,30 +774,99 @@ export class BrowserPianoEngine {
           totalShadowMs += shadowPred.latencyMs;
           shadowCount += 1;
 
-          const prob = clamp01(shadowPred.prob);
+          const rawProb = clamp01(shadowPred.prob);
           const intensity = clamp01(shadowPred.shadowIntensity);
           const midi = hit && hit.midi >= MIDI_MIN && hit.midi <= MIDI_MAX ? hit.midi : undefined;
 
+          // Match per-key threshold to the exact calibration (white vs black) used by shadowPred
+          const basePressThresh = clamp(
+            shadowPred.threshold ?? this.shadowNet.getThreshold(hit?.isBlack ?? shadowPred.isDarkKey),
+            0.15,
+            0.92
+          );
+
+          const tipUvValid = Number.isFinite(det.tipUv.u) && Number.isFinite(det.tipUv.v);
           let slot = this.slotStates.get(det.slotId);
           if (!slot) {
-            slot = { pressed: false, midi: null, lastSeenMs: nowMs };
+            slot = {
+              pressed: false,
+              midi: null,
+              lastSeenMs: nowMs,
+              emaProb: rawProb,
+              prevTipUv: tipUvValid ? { u: det.tipUv.u, v: det.tipUv.v } : null,
+              prevTipMs: nowMs,
+              speedKwPerSec: 0,
+              onsetFrames: 0,
+              releaseFrames: 0,
+            };
             this.slotStates.set(det.slotId, slot);
+          } else {
+            const dtMs = Math.max(8, nowMs - slot.prevTipMs);
+            if (slot.prevTipUv && tipUvValid) {
+              const dtSec = dtMs / 1000.0;
+              const duKw = (det.tipUv.u - slot.prevTipUv.u) / WHITE_W_U;
+              const dvKw = (det.tipUv.v - slot.prevTipUv.v) / WHITE_W_V;
+              const rawSpeed = Math.hypot(duKw, 0.6 * dvKw) / dtSec;
+              if (Number.isFinite(rawSpeed)) {
+                const instSpeed = Math.min(25.0, rawSpeed);
+                slot.speedKwPerSec = 0.55 * instSpeed + 0.45 * slot.speedKwPerSec;
+              }
+            }
+            const tauMs = rawProb >= slot.emaProb ? 38.0 : 48.0;
+            let alpha = 1.0 - Math.exp(-dtMs / tauMs);
+            if (rawProb >= basePressThresh + 0.14) {
+              alpha = Math.max(alpha, 0.72);
+            }
+            slot.emaProb = clamp01(alpha * rawProb + (1.0 - alpha) * slot.emaProb);
+            if (tipUvValid) {
+              slot.prevTipUv = { u: det.tipUv.u, v: det.tipUv.v };
+            }
+            slot.prevTipMs = nowMs;
+            slot.lastSeenMs = nowMs;
           }
-          slot.lastSeenMs = nowMs;
+
+          // Speed-damped press/release hysteresis + brief onset/release debounce
+          const speedBoost =
+            slot.speedKwPerSec > 2.2
+              ? Math.min(0.24, (slot.speedKwPerSec - 2.2) * 0.045)
+              : 0.0;
+          const effPressThresh = Math.min(0.94, basePressThresh + speedBoost);
+          const effReleaseThresh = Math.max(0.12, basePressThresh - HYSTERESIS_BAND);
 
           const wasPressed = slot.pressed;
           const prevMidi = slot.midi;
           let nextPressed = wasPressed;
 
-          if (!wasPressed && prob >= pressThresh && midi !== undefined) {
-            nextPressed = true;
-          } else if (wasPressed && (prob < releaseThresh || midi === undefined)) {
-            nextPressed = false;
+          if (!wasPressed) {
+            if (midi !== undefined && slot.emaProb >= effPressThresh) {
+              slot.onsetFrames += 1;
+              const strongTap =
+                rawProb >= Math.min(0.95, effPressThresh + 0.14) && slot.speedKwPerSec < 3.0;
+              const onsetNeeded = strongTap ? 1 : 2;
+              if (slot.onsetFrames >= onsetNeeded) {
+                nextPressed = true;
+                slot.releaseFrames = 0;
+              }
+            } else {
+              slot.onsetFrames = 0;
+            }
+          } else {
+            slot.onsetFrames = 0;
+            if (midi === undefined || slot.emaProb < effReleaseThresh) {
+              slot.releaseFrames += 1;
+              const decisiveLift = midi !== undefined && rawProb < effReleaseThresh - 0.12;
+              const releaseNeeded = decisiveLift ? 1 : 2;
+              if (slot.releaseFrames >= releaseNeeded) {
+                nextPressed = false;
+              }
+            } else {
+              slot.releaseFrames = 0;
+            }
           }
 
           if (nextPressed && midi !== undefined) {
             if (!wasPressed) {
-              const vel = Math.max(0.35, Math.min(0.98, 0.45 + 0.55 * prob));
+              const vel = Math.max(0.35, Math.min(0.98, 0.45 + 0.55 * slot.emaProb));
               const hand: Hand = midi < 60 ? 'left' : 'right';
               slot.pressed = true;
               slot.midi = midi;
@@ -755,12 +874,12 @@ export class BrowserPianoEngine {
             } else if (prevMidi !== null && prevMidi !== midi) {
               // Finger slid to a neighboring key while staying pressed
               this.emitNoteOff(prevMidi, det.slotId);
-              const vel = Math.max(0.35, Math.min(0.98, 0.45 + 0.55 * prob));
+              const vel = Math.max(0.35, Math.min(0.98, 0.45 + 0.55 * slot.emaProb));
               const hand: Hand = midi < 60 ? 'left' : 'right';
               slot.midi = midi;
               this.emitNoteOn(midi, vel, hand, det.slotId);
             }
-          } else if (wasPressed) {
+          } else if (wasPressed && !nextPressed) {
             if (prevMidi !== null) {
               this.emitNoteOff(prevMidi, det.slotId);
             }
@@ -776,7 +895,7 @@ export class BrowserPianoEngine {
             yNorm: clamp01(det.tipPx.y / h),
             pressed: slot.pressed,
             midi,
-            shadowProb: Number(prob.toFixed(3)),
+            shadowProb: Number(slot.emaProb.toFixed(3)),
             shadowIntensity: Number(intensity.toFixed(3)),
           });
         }
@@ -867,6 +986,156 @@ export class BrowserPianoEngine {
       }
     } finally {
       this.scheduleNextFrame(token);
+    }
+  }
+
+  private applyPaperWhiteBalanceToRectRgb(buf: Float32Array, keysRes: ClientKeysResult): void {
+    const uSpan = RECT_U_MAX - RECT_U_MIN;
+    const vSpan = RECT_V_MAX - RECT_V_MIN;
+    const toRx = (u: number): number =>
+      clamp(Math.round(((u - RECT_U_MIN) / uSpan) * RECT_W), 0, RECT_W - 1);
+    const toRy = (v: number): number =>
+      clamp(Math.round(((v - RECT_V_MIN) / vSpan) * RECT_H), 0, RECT_H - 1);
+
+    let nSamp = 0;
+    const addSample = (rx: number, ry: number): void => {
+      if (nSamp >= WB_MAX_SAMPLES) return;
+      const off = (ry * RECT_W + rx) * 3;
+      const r = buf[off];
+      const g = buf[off + 1];
+      const b = buf[off + 2];
+      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return;
+      const y = 0.299 * r + 0.587 * g + 0.114 * b;
+      this.wbR[nSamp] = r;
+      this.wbG[nSamp] = g;
+      this.wbB[nSamp] = b;
+      this.wbLuma[nSamp] = y;
+      nSamp++;
+    };
+
+    // Primary: sample unoccluded white-key lower aprons when key tracker is locked
+    const ryApron0 = toRy(BLACK_V1 + 0.04);
+    const ryApron1 = toRy(PIANO_V1 - 0.02);
+    for (const k of keysRes.keys) {
+      if (k.isBlack || k.occluded || k.confidence < 0.65) continue;
+      const wIdx = WHITE_INDEX_BY_MIDI.get(k.midi);
+      if (wIdx === undefined) continue;
+      const u0 = PIANO_U0 + wIdx * WHITE_W_U;
+      const rx0 = toRx(u0 + 0.28 * WHITE_W_U);
+      const rx1 = toRx(u0 + 0.72 * WHITE_W_U);
+      for (let ry = ryApron0; ry <= ryApron1; ry += 3) {
+        for (let rx = rx0; rx <= rx1; rx += 3) {
+          addSample(rx, ry);
+        }
+      }
+    }
+
+    // Fallback: sample full rectified lower white-key apron & top/bottom A4 paper margins
+    if (nSamp < 24) {
+      const rxMin = toRx(PIANO_U0 + 0.04);
+      const rxMax = toRx(PIANO_U1 - 0.04);
+      for (let ry = ryApron0; ry <= ryApron1; ry += 4) {
+        for (let rx = rxMin; rx <= rxMax; rx += 5) {
+          addSample(rx, ry);
+        }
+      }
+      const rxMargin0 = toRx(0.06);
+      const rxMargin1 = toRx(0.94);
+      const bands: ReadonlyArray<[number, number]> = [
+        [toRy(0.03), toRy(0.13)],
+        [toRy(0.87), toRy(0.96)],
+      ];
+      for (const [my0, my1] of bands) {
+        for (let ry = my0; ry <= my1; ry += 3) {
+          for (let rx = rxMargin0; rx <= rxMargin1; rx += 6) {
+            addSample(rx, ry);
+          }
+        }
+      }
+    }
+
+    if (nSamp >= 16) {
+      const p85 = quantileF32(this.wbLuma, nSamp, 0.85, this.wbSortScratch);
+      if (p85 >= 24.0 / 255.0) {
+        let brightThresh = Math.max(18.0 / 255.0, 0.55 * p85);
+        let nBright = 0;
+        for (let i = 0; i < nSamp; i++) {
+          if (this.wbLuma[i] >= brightThresh && this.wbLuma[i] < 248.0 / 255.0) nBright++;
+        }
+        if (nBright < 10) {
+          brightThresh = Math.max(14.0 / 255.0, 0.40 * p85);
+          nBright = 0;
+          for (let i = 0; i < nSamp; i++) {
+            if (this.wbLuma[i] >= brightThresh && this.wbLuma[i] < 248.0 / 255.0) nBright++;
+          }
+        }
+
+        if (nBright >= 8) {
+          let k = 0;
+          for (let i = 0; i < nSamp; i++) {
+            const y = this.wbLuma[i];
+            if (y >= brightThresh && y < 248.0 / 255.0) {
+              const r = this.wbR[i];
+              const g = this.wbG[i];
+              const b = this.wbB[i];
+              const cMax = Math.max(r, g, b);
+              const cMin = Math.min(r, g, b);
+              this.wbSat[k] = (cMax - cMin) / Math.max(cMax, 20.0 / 255.0);
+              this.wbLowR[k] = r;
+              this.wbLowG[k] = g;
+              this.wbLowB[k] = b;
+              k++;
+            }
+          }
+          const satCut = Math.min(0.40, quantileF32(this.wbSat, k, 0.65, this.wbSortScratch) + 0.06);
+          let nLow = 0;
+          for (let i = 0; i < k; i++) {
+            if (this.wbSat[i] <= satCut) {
+              this.wbR[nLow] = this.wbLowR[i];
+              this.wbG[nLow] = this.wbLowG[i];
+              this.wbB[nLow] = this.wbLowB[i];
+              nLow++;
+            }
+          }
+          const useN = nLow >= 10 ? nLow : k;
+          const useR = nLow >= 10 ? this.wbR : this.wbLowR;
+          const useG = nLow >= 10 ? this.wbG : this.wbLowG;
+          const useB = nLow >= 10 ? this.wbB : this.wbLowB;
+
+          const medR = quantileF32(useR, useN, 0.5, this.wbSortScratch);
+          const medG = quantileF32(useG, useN, 0.5, this.wbSortScratch);
+          const medB = quantileF32(useB, useN, 0.5, this.wbSortScratch);
+
+          if (Math.min(medR, medG, medB) >= 15.0 / 255.0) {
+            const meanC = (medR + medG + medB) / 3.0;
+            const gr = clamp(meanC / medR, 0.65, 1.55);
+            const gg = clamp(meanC / medG, 0.65, 1.55);
+            const gb = clamp(meanC / medB, 0.65, 1.55);
+            if (!this.paperWbGains) {
+              this.paperWbGains = [gr, gg, gb];
+            } else {
+              this.paperWbGains = [
+                0.22 * gr + 0.78 * this.paperWbGains[0],
+                0.22 * gg + 0.78 * this.paperWbGains[1],
+                0.22 * gb + 0.78 * this.paperWbGains[2],
+              ];
+            }
+          }
+        }
+      }
+    }
+
+    if (!this.paperWbGains) return;
+    const [gr, gg, gb] = this.paperWbGains;
+    const maxG = Math.max(gr, gg, gb);
+    const minG = Math.min(gr, gg, gb);
+    if (maxG / Math.max(minG, 1e-4) <= 1.10) return;
+
+    const total = RECT_W * RECT_H * 3;
+    for (let i = 0; i < total; i += 3) {
+      buf[i] = clamp01(buf[i] * gr);
+      buf[i + 1] = clamp01(buf[i + 1] * gg);
+      buf[i + 2] = clamp01(buf[i + 2] * gb);
     }
   }
 

@@ -55,11 +55,34 @@ class ContactShadowPrediction:
     penumbra_sharpness: float
     shadow_mask: np.ndarray  # (16, 16) float32 in [0, 1]
     latency_ms: float
+    threshold: float = 0.5
+    is_dark_key: bool = False
 
 
 def _sigmoid_scalar(x: float) -> float:
-    xc = max(-30.0, min(30.0, float(x)))
+    xf = float(x)
+    if not math.isfinite(xf):
+        return 1.0 if xf == float("inf") else 0.0
+    xc = max(-30.0, min(30.0, xf))
     return 1.0 / (1.0 + math.exp(-xc))
+
+
+def _safe_float(
+    val: Any,
+    default: float,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    f = float(val)
+    if not math.isfinite(f):
+        return default
+    if lo is not None and f < lo:
+        return default
+    if hi is not None and f > hi:
+        return default
+    return f
 
 
 def _create_litert_interpreter(model_path: Path, num_threads: int = 2) -> Tuple[Any, str]:
@@ -108,12 +131,37 @@ class BentContactShadowDetector:
             except Exception:
                 self._meta = {}
 
-        self.temperature: float = float(self._meta.get("temperature", 1.0))
-        if not (0.1 <= self.temperature <= 10.0):
-            self.temperature = 1.0
-        self.logit_bias: float = float(self._meta.get("logit_bias", 0.0))
-        self.threshold: float = float(self._meta.get("threshold", 0.5))
-        self.version: str = str(self._meta.get("version", "BentContactShadowNet-v1.0"))
+        self.temperature: float = _safe_float(self._meta.get("temperature"), 1.0, 0.1, 10.0)
+        self.logit_bias: float = _safe_float(self._meta.get("logit_bias"), 0.0)
+        self.threshold: float = _safe_float(self._meta.get("threshold"), 0.5, 0.01, 0.99)
+        self.dark_key_phys_threshold: float = _safe_float(
+            self._meta.get("dark_key_phys_threshold"), 0.5, 0.0, 1.0
+        )
+
+        # Backwards-compatible per-key-type Platt calibration (falls back cleanly to global v2.2 params)
+        self.temperature_white: float = _safe_float(
+            self._meta.get("temperature_white"), self.temperature, 0.1, 10.0
+        )
+        self.logit_bias_white: float = _safe_float(
+            self._meta.get("logit_bias_white"), self.logit_bias
+        )
+        self.threshold_white: float = _safe_float(
+            self._meta.get("threshold_white"), self.threshold, 0.01, 0.99
+        )
+        self.temperature_black: float = _safe_float(
+            self._meta.get("temperature_black"), self.temperature, 0.1, 10.0
+        )
+        self.logit_bias_black: float = _safe_float(
+            self._meta.get("logit_bias_black"), self.logit_bias
+        )
+        self.threshold_black: float = _safe_float(
+            self._meta.get("threshold_black"), self.threshold, 0.01, 0.99
+        )
+
+        raw_ver = self._meta.get("version")
+        self.version: str = (
+            raw_ver if isinstance(raw_ver, str) and len(raw_ver) > 0 else "BentContactShadowNet-v1.0"
+        )
 
         if not self.model_path.exists():
             raise FileNotFoundError(f"Contact-shadow LiteRT model not found: {self.model_path}")
@@ -163,6 +211,18 @@ class BentContactShadowDetector:
         self._interp.set_tensor(self._phys_in_idx, self._phys_buf)
         self._interp.invoke()
 
+    def threshold_for_key(self, is_dark_key: Optional[bool] = None) -> float:
+        """Return calibrated probability threshold for white (`False`), black (`True`), or global (`None`)."""
+        if is_dark_key is None:
+            return self.threshold
+        return self.threshold_black if is_dark_key else self.threshold_white
+
+    def calibration_for_key(self, is_dark_key: bool) -> Tuple[float, float, float]:
+        """Return `(temperature, logit_bias, threshold)` for black (`True`) or white (`False`) keys."""
+        if is_dark_key:
+            return self.temperature_black, self.logit_bias_black, self.threshold_black
+        return self.temperature_white, self.logit_bias_white, self.threshold_white
+
     def predict(
         self,
         frame_bgr: np.ndarray,
@@ -188,10 +248,18 @@ class BentContactShadowDetector:
         self._interp.invoke()
 
         raw_logit = float(np.asarray(self._interp.get_tensor(self._logit_out_idx)).ravel()[0])
-        prob = _sigmoid_scalar((raw_logit + self.logit_bias) / self.temperature)
+        if not math.isfinite(raw_logit):
+            raw_logit = -10.0
+
+        dark_val = float(phys[5])
+        is_dark_key = math.isfinite(dark_val) and (dark_val >= self.dark_key_phys_threshold)
+        temp, bias, thr = self.calibration_for_key(is_dark_key)
+        prob = _sigmoid_scalar((raw_logit + bias) / temp)
 
         if self._mask_out_idx >= 0:
             mask_raw = np.asarray(self._interp.get_tensor(self._mask_out_idx), dtype=np.float32)
+            if not np.all(np.isfinite(mask_raw)):
+                mask_raw = np.nan_to_num(mask_raw, nan=0.0, posinf=1.0, neginf=0.0)
             shadow_mask = np.clip(mask_raw.reshape(MASK_SIZE, MASK_SIZE), 0.0, 1.0)
             mask_peak = float(np.max(shadow_mask))
         else:
@@ -199,8 +267,10 @@ class BentContactShadowDetector:
             mask_peak = 0.0
 
         # Blend physical core shadow opacity with learned contact-shadow heatmap activation
-        core_opacity = float(np.clip(phys[0], 0.0, 1.0))
-        penumbra_sharpness = float(np.clip(phys[1], 0.0, 1.0))
+        c0 = float(phys[0])
+        c1 = float(phys[1])
+        core_opacity = float(np.clip(c0, 0.0, 1.0)) if math.isfinite(c0) else 0.0
+        penumbra_sharpness = float(np.clip(c1, 0.0, 1.0)) if math.isfinite(c1) else 0.0
         shadow_intensity = float(np.clip(0.55 * mask_peak + 0.45 * core_opacity, 0.0, 1.0))
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -211,6 +281,8 @@ class BentContactShadowDetector:
             penumbra_sharpness=penumbra_sharpness,
             shadow_mask=shadow_mask,
             latency_ms=latency_ms,
+            threshold=thr,
+            is_dark_key=is_dark_key,
         )
 
     def model_info(self) -> Dict[str, Any]:
@@ -227,6 +299,13 @@ class BentContactShadowDetector:
             "temperature": self.temperature,
             "logit_bias": self.logit_bias,
             "threshold": self.threshold,
+            "temperature_white": self.temperature_white,
+            "logit_bias_white": self.logit_bias_white,
+            "threshold_white": self.threshold_white,
+            "temperature_black": self.temperature_black,
+            "logit_bias_black": self.logit_bias_black,
+            "threshold_black": self.threshold_black,
+            "dark_key_phys_threshold": self.dark_key_phys_threshold,
             "val_metrics": self._meta.get("val_metrics", {}),
         }
 
@@ -416,6 +495,7 @@ def _run_self_test() -> int:
     def _eval_detector(det: BentContactShadowDetector, label: str, bend_mode: str) -> Dict[str, float]:
         ys: List[int] = []
         probs: List[float] = []
+        thrs: List[float] = []
         lats: List[float] = []
         sh_pos: List[float] = []
         sh_neg: List[float] = []
@@ -431,6 +511,7 @@ def _run_self_test() -> int:
             pred = det.predict(wf, wtip, dip_px=wdip, key_quad_px=wkq, finger_scale_px=s_px)
             ys.append(y)
             probs.append(pred.prob)
+            thrs.append(pred.threshold)
             lats.append(pred.latency_ms)
             if y == 1:
                 sh_pos.append(pred.shadow_intensity)
@@ -439,7 +520,8 @@ def _run_self_test() -> int:
 
         y_arr = np.array(ys, dtype=np.float64)
         p_arr = np.array(probs, dtype=np.float64)
-        pred_bin = p_arr >= det.threshold
+        t_arr = np.array(thrs, dtype=np.float64)
+        pred_bin = p_arr >= t_arr
         tp = int(np.sum(pred_bin & (y_arr > 0.5)))
         fp = int(np.sum(pred_bin & (y_arr <= 0.5)))
         tn = int(np.sum((~pred_bin) & (y_arr <= 0.5)))

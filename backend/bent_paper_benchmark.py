@@ -16,9 +16,11 @@ Run:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -55,7 +57,9 @@ from backend.individual_key_tracker import (  # noqa: E402
 # ---------------------------------------------------------------------------
 # Cached Bent-Paper Forward & Inverse Displacement Fields
 # ---------------------------------------------------------------------------
-_REMAP_CACHE: Dict[Tuple[int, int, str, float], Tuple[np.ndarray, np.ndarray]] = {}
+_REMAP_CACHE_MAX = 16
+_REMAP_CACHE_LOCK = threading.Lock()
+_REMAP_CACHE: "OrderedDict[Tuple[int, int, str, float], Tuple[np.ndarray, np.ndarray]]" = OrderedDict()
 
 
 def _forward_displacement(
@@ -132,8 +136,11 @@ def warp_points_forward(
 def _get_inverse_remap(w: int, h: int, mode: str, strength: float) -> Tuple[np.ndarray, np.ndarray]:
     """Invert forward displacement via fixed-point iteration for exact `cv2.remap`."""
     key = (int(w), int(h), mode.strip().lower(), round(float(strength), 4))
-    if key in _REMAP_CACHE:
-        return _REMAP_CACHE[key]
+    with _REMAP_CACHE_LOCK:
+        cached = _REMAP_CACHE.get(key)
+        if cached is not None:
+            _REMAP_CACHE.move_to_end(key)
+            return cached
 
     grid_x, grid_y = np.meshgrid(
         np.arange(w, dtype=np.float32),
@@ -147,7 +154,11 @@ def _get_inverse_remap(w: int, h: int, mode: str, strength: float) -> Tuple[np.n
         src_x = grid_x - dx
         src_y = grid_y - dy
 
-    _REMAP_CACHE[key] = (src_x, src_y)
+    with _REMAP_CACHE_LOCK:
+        _REMAP_CACHE[key] = (src_x, src_y)
+        _REMAP_CACHE.move_to_end(key)
+        while len(_REMAP_CACHE) > _REMAP_CACHE_MAX:
+            _REMAP_CACHE.popitem(last=False)
     return src_x, src_y
 
 
@@ -308,19 +319,27 @@ def synthesize_a4_piano_frame(
 # ---------------------------------------------------------------------------
 def _polygon_iou(q1: np.ndarray, q2: np.ndarray) -> float:
     """Compute exact rasterized IoU between two 4-vertex polygons in a tight local bounding box."""
-    pts = np.vstack([q1, q2]).astype(np.float64)
+    q1_a = np.asarray(q1, dtype=np.float64)
+    q2_a = np.asarray(q2, dtype=np.float64)
+    if q1_a.shape != (4, 2) or q2_a.shape != (4, 2):
+        return 0.0
+    if not (np.all(np.isfinite(q1_a)) and np.all(np.isfinite(q2_a))):
+        return 0.0
+    pts = np.vstack([q1_a, q2_a])
     x0 = int(math.floor(float(pts[:, 0].min()))) - 2
     y0 = int(math.floor(float(pts[:, 1].min()))) - 2
     x1 = int(math.ceil(float(pts[:, 0].max()))) + 2
     y1 = int(math.ceil(float(pts[:, 1].max()))) + 2
     bw = max(2, x1 - x0)
     bh = max(2, y1 - y0)
+    if bw > 4096 or bh > 4096:
+        return 0.0
     # 2x supersampled rasterization for subpixel IoU accuracy
     s = 2
     m1 = np.zeros((bh * s, bw * s), dtype=np.uint8)
     m2 = np.zeros((bh * s, bw * s), dtype=np.uint8)
-    p1 = np.round((q1 - np.array([[x0, y0]])) * s).astype(np.int32)
-    p2 = np.round((q2 - np.array([[x0, y0]])) * s).astype(np.int32)
+    p1 = np.round((q1_a - np.array([[x0, y0]])) * s).astype(np.int32)
+    p2 = np.round((q2_a - np.array([[x0, y0]])) * s).astype(np.int32)
     cv2.fillConvexPoly(m1, p1, 1)
     cv2.fillConvexPoly(m2, p2, 1)
     inter = int(np.count_nonzero(m1 & m2))
@@ -570,16 +589,24 @@ def run_benchmark() -> int:
         int(max(c4_q[:, 0].max(), e4_q[:, 0].max())) + 5,
         int(max(c4_q[:, 1].max(), e4_q[:, 1].max())) + 5,
     )
+    ok_all = True
     res_occ = occ_tracker.update(warped_arch, H_arch, hand_boxes_px=[hand_box])
     occ_count = sum(1 for k in res_occ.keys if k.occluded)
-    c4_drift = float(np.linalg.norm(res_occ.keys_by_midi[60].quad_px - c4_q, axis=1).mean())
+    if 60 in res_occ.keys_by_midi:
+        c4_drift = float(np.linalg.norm(res_occ.keys_by_midi[60].quad_px - c4_q, axis=1).mean())
+    else:
+        c4_drift = 99.0
+        ok_all = False
+    occ_ok = (res_occ.keys_locked == 25) and (occ_count >= 2) and (c4_drift < 8.0)
+    if not occ_ok:
+        ok_all = False
     print(
         f"\nOcclusion IDW Check (arch + hand over C4..E4): "
-        f"keys_locked={res_occ.keys_locked}/25, occluded={occ_count}, C4 drift={c4_drift:.2f}px"
+        f"keys_locked={res_occ.keys_locked}/25, occluded={occ_count}, "
+        f"C4 drift={c4_drift:.2f}px | {'PASS' if occ_ok else 'FAIL'}"
     )
 
     # 3. Non-Paper False-Lock Rejection Suite (H_norm_to_px=None on faces/blinds/office/noise)
-    ok_all = True
     print("\n=== Non-Paper False-Lock Rejection (H_norm_to_px=None) ===")
     for neg_name, neg_frame in _synthesize_non_paper_negative_frames(1280, 720):
         neg_tr = IndividualKeyTracker(temporal_smoothing=False)

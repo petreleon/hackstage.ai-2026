@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import hashlib
 import json
 import struct
 import threading
 import time
-from typing import Any, Callable, Dict, Optional, Set
+from typing import Any, Callable, Deque, Dict, Optional, Set
 from urllib.parse import urlsplit
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -117,53 +118,77 @@ async def _read_http_request(
 class _WSClient:
     """Per-connection WebSocket outbound queue so one slow peer never stalls others."""
 
-    def __init__(self, writer: asyncio.StreamWriter, peer: Any) -> None:
+    def __init__(self, writer: asyncio.StreamWriter, peer: Any, max_queue: int = 48) -> None:
         self.writer = writer
         self.peer = peer
         self.closed = False
-        self.queue: asyncio.Queue[tuple[bool, bytes]] = asyncio.Queue(maxsize=48)
+        self._closing = False
+        self._max_queue = max(8, int(max_queue))
+        self._deque: Deque[tuple[bool, bytes]] = deque()
+        self._wake = asyncio.Event()
         self._writer_task: Optional[asyncio.Task[None]] = None
 
     def start(self) -> None:
         self._writer_task = asyncio.create_task(self._send_loop())
 
     def enqueue_frame(self, frame_bytes: bytes, *, droppable: bool = False) -> None:
-        if self.closed:
+        if self.closed or self._closing:
             return
-        if self.queue.full():
-            if droppable:
-                # Drop oldest queued item if we can, otherwise drop this stale status frame
-                try:
-                    self.queue.get_nowait()
-                except asyncio.QueueEmpty:
+        if len(self._deque) >= self._max_queue:
+            # Prefer evicting the oldest droppable frame so high-priority note_on/note_off survive
+            evicted = False
+            for idx, (is_drop, _) in enumerate(self._deque):
+                if is_drop:
+                    del self._deque[idx]
+                    evicted = True
+                    break
+            if not evicted:
+                if droppable:
                     return
-            else:
-                # High-priority note_on/note_off/pong: evict oldest item to make room
-                try:
-                    self.queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-        try:
-            self.queue.put_nowait((droppable, frame_bytes))
-        except asyncio.QueueFull:
-            pass
+                self._deque.popleft()
+        self._deque.append((droppable, frame_bytes))
+        self._wake.set()
 
     async def _send_loop(self) -> None:
         try:
             while not self.closed:
-                _, frame_bytes = await self.queue.get()
-                if self.closed:
+                while self._deque:
+                    _, frame_bytes = self._deque.popleft()
+                    if self.closed:
+                        break
+                    self.writer.write(frame_bytes)
+                    await self.writer.drain()
+                if self._closing:
                     break
-                self.writer.write(frame_bytes)
-                await self.writer.drain()
+                self._wake.clear()
+                if not self._deque and not self._closing and not self.closed:
+                    await self._wake.wait()
         except (ConnectionError, OSError, asyncio.CancelledError):
             pass
         finally:
             self.closed = True
 
+    async def flush_and_close(
+        self, final_frame: Optional[bytes] = None, *, timeout: float = 0.25
+    ) -> None:
+        """Flush pending frames (plus an optional final close frame) via _send_loop, then close."""
+        if not self.closed and not self._closing:
+            self._closing = True
+            if final_frame is not None:
+                self._deque.append((False, final_frame))
+            self._wake.set()
+            if self._writer_task is not None and not self._writer_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._writer_task), timeout=timeout)
+                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                    pass
+        await self.close()
+
     async def close(self) -> None:
         if not self.closed:
             self.closed = True
+        self._closing = True
+        self._wake.set()
         if self._writer_task is not None and not self._writer_task.done():
             self._writer_task.cancel()
             try:
@@ -257,11 +282,7 @@ class RealtimeTransportServer:
         self._clients.clear()
         close_frame = _build_ws_frame(0x8, struct.pack("!H", 1001))
         for client in clients:
-            try:
-                client.writer.write(close_frame)
-            except Exception:
-                pass
-            await client.close()
+            await client.flush_and_close(close_frame, timeout=0.15)
 
         mjpeg_writers = list(self._mjpeg_writers)
         self._mjpeg_writers.clear()
@@ -301,8 +322,11 @@ class RealtimeTransportServer:
             self._latest_jpeg = jpeg_bytes
             self._latest_frame_seq += 1
         loop = self._loop
-        if loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(self._notify_new_frame)
+        if loop is not None and not self._stopping and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._notify_new_frame)
+            except RuntimeError:
+                pass
 
     def _notify_new_frame(self) -> None:
         ev = self._frame_event
@@ -321,13 +345,16 @@ class RealtimeTransportServer:
         text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         frame_bytes = _build_ws_frame(0x1, text.encode("utf-8"))
         loop = self._loop
-        if loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(
-                self._broadcast_frame_bytes,
-                frame_bytes,
-                droppable,
-                cache_as_status,
-            )
+        if loop is not None and not self._stopping and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(
+                    self._broadcast_frame_bytes,
+                    frame_bytes,
+                    droppable,
+                    cache_as_status,
+                )
+            except RuntimeError:
+                pass
 
     def _broadcast_frame_bytes(
         self,
@@ -407,6 +434,10 @@ class RealtimeTransportServer:
             await writer.drain()
         except Exception:
             writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
             return
 
         client = _WSClient(writer, peer)
@@ -420,15 +451,27 @@ class RealtimeTransportServer:
         frag_opcode: Optional[int] = None
         frag_chunks: list[bytes] = []
         frag_total_len = 0
+        close_to_send: Optional[bytes] = None
 
         try:
             while not client.closed:
                 hdr = await reader.readexactly(2)
                 b0, b1 = hdr[0], hdr[1]
                 fin = bool(b0 & 0x80)
+                rsv = b0 & 0x70
                 opcode = b0 & 0x0F
                 masked = bool(b1 & 0x80)
                 length = b1 & 0x7F
+
+                if rsv != 0 or not masked:
+                    # RFC 6455 §5.1 & §5.2: RSV bits must be 0 (no extensions) and client frames must be masked
+                    close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1002))
+                    break
+
+                if (opcode & 0x08) and (not fin or length > 125):
+                    # RFC 6455 §5.5: control frames must not be fragmented and length <= 125
+                    close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1002))
+                    break
 
                 if length == 126:
                     ext = await reader.readexactly(2)
@@ -439,28 +482,37 @@ class RealtimeTransportServer:
 
                 if length > _MAX_WS_PAYLOAD_BYTES:
                     # 1009 Message Too Big
-                    client.enqueue_frame(_build_ws_frame(0x8, struct.pack("!H", 1009)))
+                    close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1009))
                     break
 
-                mask_key = await reader.readexactly(4) if masked else b""
+                mask_key = await reader.readexactly(4)
                 payload = await reader.readexactly(length) if length > 0 else b""
-                if masked and payload:
+                if payload:
                     payload = _unmask_payload(payload, mask_key)
 
                 # Control frames (may be interleaved inside fragmented messages)
                 if opcode == 0x8:  # Close
-                    close_payload = payload[:2] if len(payload) >= 2 else struct.pack("!H", 1000)
-                    client.enqueue_frame(_build_ws_frame(0x8, close_payload))
-                    await asyncio.sleep(0.02)
+                    if len(payload) == 1:
+                        close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1002))
+                    else:
+                        close_payload = payload[:2] if len(payload) >= 2 else struct.pack("!H", 1000)
+                        close_to_send = _build_ws_frame(0x8, close_payload)
                     break
                 if opcode == 0x9:  # Ping -> Pong
                     client.enqueue_frame(_build_ws_frame(0xA, payload[:125]))
                     continue
                 if opcode == 0xA:  # Pong
                     continue
+                if opcode & 0x08:  # Reserved control opcodes 0xB..0xF
+                    close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1002))
+                    break
 
                 # Data frames (text=0x1, binary=0x2, continuation=0x0)
                 if opcode in (0x1, 0x2):
+                    if frag_opcode is not None:
+                        # RFC 6455 §5.4: cannot start a new data frame before finishing active fragmented message
+                        close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1002))
+                        break
                     if fin:
                         full_payload = payload
                         msg_opcode = opcode
@@ -471,10 +523,11 @@ class RealtimeTransportServer:
                         continue
                 elif opcode == 0x0:
                     if frag_opcode is None:
-                        continue
+                        close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1002))
+                        break
                     frag_total_len += len(payload)
                     if frag_total_len > _MAX_WS_PAYLOAD_BYTES:
-                        client.enqueue_frame(_build_ws_frame(0x8, struct.pack("!H", 1009)))
+                        close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1009))
                         break
                     frag_chunks.append(payload)
                     if not fin:
@@ -485,8 +538,8 @@ class RealtimeTransportServer:
                     frag_chunks = []
                     frag_total_len = 0
                 else:
-                    # Unknown opcode -> close with 1002 Protocol Error
-                    client.enqueue_frame(_build_ws_frame(0x8, struct.pack("!H", 1002)))
+                    # Unknown / reserved non-control opcode -> close with 1002 Protocol Error
+                    close_to_send = _build_ws_frame(0x8, struct.pack("!H", 1002))
                     break
 
                 if msg_opcode == 0x1:
@@ -495,7 +548,10 @@ class RealtimeTransportServer:
             pass
         finally:
             self._clients.discard(client)
-            await client.close()
+            if close_to_send is not None:
+                await client.flush_and_close(close_to_send, timeout=0.2)
+            else:
+                await client.close()
 
     def _dispatch_text_message(self, payload: bytes) -> None:
         if self._on_command is None:
@@ -648,6 +704,7 @@ class RealtimeTransportServer:
             200: "OK",
             404: "Not Found",
             405: "Method Not Allowed",
+            500: "Internal Server Error",
             503: "Service Unavailable",
         }
         reason = reasons.get(status_code, "OK")

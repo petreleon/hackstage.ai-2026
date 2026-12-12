@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Google Colab A100 GPU trainer (v2.2) for BentContactShadowNet.
+"""Google Colab A100 GPU trainer (v3.0) for BentContactShadowNet.
 
-Trains `BentContactShadowNet` (dual-head FP32 + full-INT8 LiteRT) with strictly
+Trains `BentContactShadowNet v3.0` (dual-head FP32 + full-INT8 LiteRT) with strictly
 session-disjoint multi-domain evaluation & anti-overfitting regularization:
   - Train pool:
       1. 6 real sessions in `/content/drive/MyDrive/piano_v8/real_train_v80.npz`
          (1504, 1730, 2013, 2156_v414, 1425_v51, blackkeys + arch/crease/wave warps)
-      2. Live bent+flat demo session `recordings/session_20261212_163636/` (2x weight)
+      2. Live bent+flat demo session `recordings/session_20261212_163636/` (domain-balanced)
   - Strictly Unseen Held-Out Validation (ZERO training leakage):
       1. `session_20261202_1815` (warm overhead, flat + arch-bent)
       2. 100% of `recordings/session_20261212_145311/` (f=0..690, blue stage + black keys)
 
-Anti-overfitting & generalization upgrades (v2.2):
-  - L2 weight decay (`AdamW` + `L2(1e-4)`), `SpatialDropout2D(0.12)`, head dropout
-  - 3-epoch linear warmup + CosineDecay schedule
-  - Binary cross-entropy label smoothing (`0.05`)
-  - Weight EMA (`decay=0.985`, evaluated alongside raw weights)
-  - Random 2D crop shift (`+-3 px`), peripheral `8x8` cutout, LED/glare & back-lit augs
+v3.0 Architecture & Training Upgrades:
+  - Multi-scale (3x3 + 5x5) depthwise-separable residual blocks + SE channel attention
+  - Physics-guided FiLM conditioning (`Multiply` + `Add`) inside Stage 2 & Stage 3 blocks
+  - Focal / hover-weighted BCE + Soft Dice+BCE auxiliary mask loss + MixUp (Beta(0.35, 0.35))
+  - Domain-balanced / worst-group weighting + Stage-2 hard-negative hover mining
+  - Synchronized per-sample crop+mask 2D shift, LED/glare & backlit proximal-shadow augs
+  - Multi-domain checkpoint selection (flat, bent-arch, black-key, unseen blue stage)
+  - Per-key-type Platt calibration (`*_white`, `*_black`) alongside global keys in `_meta.json`
 """
 
 from __future__ import annotations
@@ -63,13 +65,20 @@ from backend.train_contact_shadow_metal import (  # noqa: E402
     FINGER_LANDMARK_INDICES,
     _compute_finger_scale_px,
     _eval_exported_tflite,
-    _make_tf_spatial_grids,
     _sigmoid,
-    build_augmented_dataset,
-    build_bent_contact_shadow_net,
+    build_augmented_dataset_v3,
+    build_bent_contact_shadow_net_v3,
     compute_auroc,
     compute_binary_metrics,
+    compute_binary_metrics_per_key,
+    compute_domain_balanced_weights,
+    compute_multidomain_selection_score,
+    empty_dataset_dict,
     export_tflite_models,
+    fit_per_key_calibration_and_thresholds,
+    make_focal_contact_loss,
+    make_mask_soft_dice_bce_loss,
+    mine_hard_negative_hover_weights,
 )
 
 DEFAULT_NPZ_PATH = Path("/content/drive/MyDrive/piano_v8/real_train_v80.npz")
@@ -89,7 +98,7 @@ DEFAULT_TRAIN_SESSIONS: Tuple[str, ...] = (
 )
 DEFAULT_VAL_SESSIONS: Tuple[str, ...] = ("session_20261202_1815",)
 
-MODEL_VERSION = "BentContactShadowNet-v2.2-colab-a100"
+MODEL_VERSION = "BentContactShadowNet-v3.0-colab-a100"
 UPSCALE_FACTOR = 3
 
 _CANON_KEY_QUADS: Dict[int, np.ndarray] = build_canonical_key_quads_norm()
@@ -448,9 +457,9 @@ def extract_npz_dataset_split(
     max_neg_ratio: float = 4.5,
     seed: int = 42,
 ) -> Dict[str, np.ndarray]:
-    """Extract & cache `(crops, phys, masks, y, weights, is_bent, is_black_key)` from real_train_v80.npz."""
+    """Extract & cache `(crops, phys, masks, y, weights, is_bent, is_black_key, is_hover_trap)` from real_train_v80.npz."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key_str = f"npz:{split_tag}:{'_'.join(session_names)}:{'_'.join(bend_modes)}:r{max_neg_ratio}:v3_wb_stage"
+    key_str = f"npz:{split_tag}:{'_'.join(session_names)}:{'_'.join(bend_modes)}:r{max_neg_ratio}:v4_wb_stage"
     cache_file = cache_dir / f"dataset_{hashlib.sha1(key_str.encode()).hexdigest()[:12]}.npz"
     if cache_file.exists():
         d = np.load(cache_file)
@@ -499,6 +508,7 @@ def extract_npz_dataset_split(
     w_list: List[float] = []
     bent_list: List[int] = []
     black_list: List[int] = []
+    hover_list: List[int] = []
 
     for fi in sorted(by_frame.keys()):
         bgr_320 = _decode_bgr_320(jb, offs, fi)
@@ -562,6 +572,11 @@ def extract_npz_dataset_split(
                 w_list.append(float(sp["weight"]))
                 bent_list.append(is_bent)
                 black_list.append(int(sp.get("is_black_key", 0)))
+                hover_list.append(1 if sp.get("is_hover_trap", False) else 0)
+
+    if not y_list:
+        print(f"[Dataset:{split_tag}] WARNING: 0 samples extracted")
+        return empty_dataset_dict()
 
     out = {
         "crops": np.stack(crops_list, axis=0).astype(np.float32),
@@ -571,6 +586,7 @@ def extract_npz_dataset_split(
         "weights": np.array(w_list, dtype=np.float32),
         "is_bent": np.array(bent_list, dtype=np.int32),
         "is_black_key": np.array(black_list, dtype=np.int32),
+        "is_hover_trap": np.array(hover_list, dtype=np.int32),
     }
     np.savez_compressed(cache_file, **out)
     print(
@@ -668,7 +684,7 @@ def extract_live_events_session(
 ) -> Dict[str, np.ndarray]:
     """Extract sustained-run touch & clean hover samples from live bent+flat session_20261212_163636."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key_str = f"live:{live_dir}:v5_live_163636"
+    key_str = f"live:{live_dir}:v6_live_163636"
     cache_file = cache_dir / f"live_{hashlib.sha1(key_str.encode()).hexdigest()[:12]}.npz"
     if cache_file.exists():
         d = np.load(cache_file)
@@ -701,6 +717,8 @@ def extract_live_events_session(
         frames_bgr[fi] = fr
         fi += 1
     cap.release()
+    if not frames_bgr:
+        raise RuntimeError(f"Failed to read any frames from {video_path}")
     fh_px, fw_px = frames_bgr[0].shape[:2]
 
     keys_by_midi_by_f = _track_stage_keys_per_frame(frames_bgr)
@@ -745,14 +763,22 @@ def extract_live_events_session(
                 midi_v = int(fg["midi"])
                 is_bent_f = bool(ev.get("is_bent", False))
                 is_blk = 1 if midi_v in _BLACK_MIDIS else 0
+                dip_raw = fg.get("dip_px")
+                dip_arr = (
+                    np.array(dip_raw, dtype=np.float32)
+                    if (isinstance(dip_raw, (list, tuple)) and len(dip_raw) >= 2 and all(math.isfinite(float(v)) for v in dip_raw[:2]))
+                    else None
+                )
                 specs_by_f[idx_f].append(
                     {
                         "tip_px": np.array(fg["tip_px"], dtype=np.float32),
+                        "dip_px": dip_arr,
                         "y": 1,
                         "midi": midi_v,
                         "is_bent_src": is_bent_f,
                         "weight": 2.5 if (is_bent_f or is_blk) else 2.0,
                         "is_black_key": is_blk,
+                        "is_hover_trap": 0,
                     }
                 )
 
@@ -777,14 +803,22 @@ def extract_live_events_session(
             seen_ff.add((idx_f, fid))
             midi_v = int(fg["midi"]) if fg.get("midi") is not None else None
             is_blk = 1 if (midi_v in _BLACK_MIDIS) else 0
+            dip_raw = fg.get("dip_px")
+            dip_arr = (
+                np.array(dip_raw, dtype=np.float32)
+                if (isinstance(dip_raw, (list, tuple)) and len(dip_raw) >= 2 and all(math.isfinite(float(v)) for v in dip_raw[:2]))
+                else None
+            )
             specs_by_f[idx_f].append(
                 {
                     "tip_px": np.array(fg["tip_px"], dtype=np.float32),
+                    "dip_px": dip_arr,
                     "y": 0,
                     "midi": midi_v,
                     "is_bent_src": bool(ev.get("is_bent", False)),
                     "weight": 1.5,
                     "is_black_key": is_blk,
+                    "is_hover_trap": 1 if midi_v is not None else 0,
                 }
             )
 
@@ -796,6 +830,7 @@ def extract_live_events_session(
     w_l: List[float] = []
     bent_l: List[int] = []
     black_l: List[int] = []
+    hover_l: List[int] = []
     bent_pos_count = 0
     flat_pos_count = 0
 
@@ -817,17 +852,22 @@ def extract_live_events_session(
 
             for sp in specs_by_f[idx_f]:
                 tip = sp["tip_px"].astype(np.float32).copy()
+                dip = sp["dip_px"].astype(np.float32).copy() if sp["dip_px"] is not None else None
                 kq = keys_by_midi.get(int(sp["midi"])) if sp["midi"] is not None else None
                 if kq is not None:
                     kq = kq.astype(np.float32).copy()
 
                 if bm != "none":
                     tip = warp_points_forward(tip.reshape(1, 2), fw_px, fh_px, bm, strength=1.0)[0]
+                    if dip is not None:
+                        dip = warp_points_forward(dip.reshape(1, 2), fw_px, fh_px, bm, strength=1.0)[0]
                     if kq is not None:
                         kq = warp_points_forward(kq, fw_px, fh_px, bm, strength=1.0)
 
                 s_est = 22.0
-                if kq is not None:
+                if dip is not None:
+                    s_est = max(float(np.linalg.norm(tip - dip)), 10.0)
+                elif kq is not None:
                     kw = 0.5 * (
                         float(np.linalg.norm(kq[1] - kq[0]))
                         + float(np.linalg.norm(kq[2] - kq[3]))
@@ -836,14 +876,16 @@ def extract_live_events_session(
 
                 jit = rng.uniform(-0.12, 0.12, size=2).astype(np.float32) * s_est
                 tip = tip + jit
+                if dip is not None:
+                    dip = dip + jit * 0.5
 
                 use_kq = kq if rng.random() > 0.25 else None
                 crop, phys, pmask = extract_bent_contact_shadow_crop(
                     work_fr,
                     tip_px=tip,
-                    dip_px=None,
+                    dip_px=dip,
                     key_quad_px=use_kq,
-                    finger_scale_px=None,
+                    finger_scale_px=s_est if dip is not None else None,
                 )
                 y_val = int(sp["y"])
                 if y_val == 1:
@@ -859,6 +901,11 @@ def extract_live_events_session(
                 w_l.append(float(sp["weight"]))
                 bent_l.append(is_bent_flag)
                 black_l.append(int(sp["is_black_key"]))
+                hover_l.append(int(sp.get("is_hover_trap", 0)))
+
+    if not y_l:
+        print(f"[LiveTrain] WARNING: 0 samples extracted from {live_dir.name}")
+        return empty_dataset_dict()
 
     out = {
         "crops": np.stack(crops_l, axis=0).astype(np.float32),
@@ -867,9 +914,9 @@ def extract_live_events_session(
         "y": np.array(y_l, dtype=np.float32),
         "weights": np.array(w_l, dtype=np.float32),
         "is_bent": np.array(bent_l, dtype=np.int32),
-        "is_black_key": np.array(black_list := black_l, dtype=np.int32),
+        "is_black_key": np.array(black_l, dtype=np.int32),
+        "is_hover_trap": np.array(hover_l, dtype=np.int32),
     }
-    del black_list
     np.savez_compressed(cache_file, **out)
     print(
         f"[LiveTrain] Extracted {live_dir.name}: N={len(out['y'])} "
@@ -888,7 +935,7 @@ def extract_stage_val_full(
 ) -> Dict[str, np.ndarray]:
     """Extract 100% of audited session_20261212_145311 (f=0..690) strictly as unseen val_stage_blue."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key_str = f"stage_full:{stage_dir}:v5_full_val_145311"
+    key_str = f"stage_full:{stage_dir}:v6_full_val_145311"
     cache_file = cache_dir / f"stage_{hashlib.sha1(key_str.encode()).hexdigest()[:12]}.npz"
     if cache_file.exists():
         d = np.load(cache_file)
@@ -924,6 +971,8 @@ def extract_stage_val_full(
         frames_bgr[fi] = fr
         fi += 1
     cap.release()
+    if not frames_bgr:
+        raise RuntimeError(f"Failed to read any frames from {video_path}")
     fh_px, fw_px = frames_bgr[0].shape[:2]
 
     keys_by_midi_by_f = _track_stage_keys_per_frame(frames_bgr)
@@ -1053,6 +1102,7 @@ def extract_stage_val_full(
         w_l: List[float] = []
         bent_l: List[int] = []
         black_l: List[int] = []
+        hover_l: List[int] = []
 
         for idx_f in target_frames:
             if not (f_min <= idx_f <= f_max):
@@ -1069,53 +1119,57 @@ def extract_stage_val_full(
             frame_specs: List[Dict[str, Any]] = []
             pos_idx_set: Set[int] = set()
             if pressed_midis:
-                # Find closest fingertip matching any audited pressed MIDI on this frame
-                best_pair: Optional[Tuple[int, int, float]] = None
+                # Match every audited pressed MIDI on this frame greedily (supports multi-key chords)
                 for m in pressed_midis:
                     c_xy = centers_by_midi[m]
-                    for ti, t in enumerate(tips_f):
-                        d_px = float(math.hypot(t["tip_px"][0] - c_xy[0], t["tip_px"][1] - c_xy[1]))
-                        if t["hit_midi"] == m or d_px <= 45.0:
-                            eff = d_px * (0.5 if t["hit_midi"] == m else 1.0)
-                            if best_pair is None or eff < best_pair[2]:
-                                best_pair = (ti, m, eff)
-                if best_pair is not None:
-                    ti, m, _ = best_pair
-                    pos_idx_set.add(ti)
-                    t = tips_f[ti]
-                    is_blk = 1 if int(m) in _BLACK_MIDIS else 0
-                    frame_specs.append(
-                        {
-                            "tip_px": t["tip_px"],
-                            "dip_px": t["dip_px"],
-                            "s_px": t["s_px"],
-                            "y": 1,
-                            "midi": int(m),
-                            "weight": 3.5 if is_blk else 2.0,
-                            "is_black_key": is_blk,
-                        }
-                    )
-                if idx_f <= 472:
+                    best_ti: Optional[int] = None
+                    best_eff = float("inf")
                     for ti, t in enumerate(tips_f):
                         if ti in pos_idx_set:
                             continue
-                        min_d = min(
-                            math.hypot(t["tip_px"][0] - centers_by_midi[m][0], t["tip_px"][1] - centers_by_midi[m][1])
-                            for m in pressed_midis
+                        d_px = float(math.hypot(t["tip_px"][0] - c_xy[0], t["tip_px"][1] - c_xy[1]))
+                        if t["hit_midi"] == m or d_px <= 45.0:
+                            eff = d_px * (0.5 if t["hit_midi"] == m else 1.0)
+                            if eff < best_eff:
+                                best_eff = eff
+                                best_ti = ti
+                    if best_ti is not None:
+                        pos_idx_set.add(best_ti)
+                        t = tips_f[best_ti]
+                        is_blk = 1 if int(m) in _BLACK_MIDIS else 0
+                        frame_specs.append(
+                            {
+                                "tip_px": t["tip_px"],
+                                "dip_px": t["dip_px"],
+                                "s_px": t["s_px"],
+                                "y": 1,
+                                "midi": int(m),
+                                "weight": 3.5 if is_blk else 2.0,
+                                "is_black_key": is_blk,
+                                "is_hover_trap": 0,
+                            }
                         )
-                        if min_d >= 65.0 and t["hit_midi"] not in pressed_midis:
-                            is_blk = 1 if (t["hit_midi"] in _BLACK_MIDIS) else 0
-                            frame_specs.append(
-                                {
-                                    "tip_px": t["tip_px"],
-                                    "dip_px": t["dip_px"],
-                                    "s_px": t["s_px"],
-                                    "y": 0,
-                                    "midi": t["hit_midi"],
-                                    "weight": 1.5,
-                                    "is_black_key": is_blk,
-                                }
-                            )
+                for ti, t in enumerate(tips_f):
+                    if ti in pos_idx_set:
+                        continue
+                    min_d = min(
+                        math.hypot(t["tip_px"][0] - centers_by_midi[m][0], t["tip_px"][1] - centers_by_midi[m][1])
+                        for m in pressed_midis
+                    )
+                    if min_d >= 65.0 and t["hit_midi"] not in pressed_midis:
+                        is_blk = 1 if (t["hit_midi"] in _BLACK_MIDIS) else 0
+                        frame_specs.append(
+                            {
+                                "tip_px": t["tip_px"],
+                                "dip_px": t["dip_px"],
+                                "s_px": t["s_px"],
+                                "y": 0,
+                                "midi": t["hit_midi"],
+                                "weight": 1.5,
+                                "is_black_key": is_blk,
+                                "is_hover_trap": 1 if t["hit_midi"] is not None else 0,
+                            }
+                        )
             elif is_hover_f:
                 for t in tips_f:
                     if t["hit_midi"] is None:
@@ -1130,6 +1184,7 @@ def extract_stage_val_full(
                             "midi": t["hit_midi"],
                             "weight": 1.5,
                             "is_black_key": is_blk,
+                            "is_hover_trap": 1,
                         }
                     )
 
@@ -1184,17 +1239,10 @@ def extract_stage_val_full(
                     w_l.append(float(sp["weight"]))
                     bent_l.append(is_bent)
                     black_l.append(int(sp["is_black_key"]))
+                    hover_l.append(int(sp.get("is_hover_trap", 0)))
 
         if not y_l:
-            return {
-                "crops": np.zeros((0, CROP_SIZE, CROP_SIZE, CROP_CHANNELS), dtype=np.float32),
-                "phys": np.zeros((0, PHYS_DIM), dtype=np.float32),
-                "masks": np.zeros((0, MASK_SIZE, MASK_SIZE, 1), dtype=np.float32),
-                "y": np.zeros((0,), dtype=np.float32),
-                "weights": np.zeros((0,), dtype=np.float32),
-                "is_bent": np.zeros((0,), dtype=np.int32),
-                "is_black_key": np.zeros((0,), dtype=np.int32),
-            }
+            return empty_dataset_dict()
         return {
             "crops": np.stack(crops_l, axis=0).astype(np.float32),
             "phys": np.stack(phys_l, axis=0).astype(np.float32),
@@ -1203,6 +1251,7 @@ def extract_stage_val_full(
             "weights": np.array(w_l, dtype=np.float32),
             "is_bent": np.array(bent_l, dtype=np.int32),
             "is_black_key": np.array(black_l, dtype=np.int32),
+            "is_hover_trap": np.array(hover_l, dtype=np.int32),
         }
 
     va = _collect_split(0, 690, ("none",), is_train=False)
@@ -1218,444 +1267,18 @@ def extract_stage_val_full(
 
 
 # ---------------------------------------------------------------------------
-# Regularized Network, Anti-Overfitting Augmentations & Warmup+Cosine+EMA
+# Helpers & v3.0 Main Training Loop (imports v3.0 architecture/aug/losses/cal from metal)
 # ---------------------------------------------------------------------------
-def _ds_block_reg(
-    layers: Any,
-    x: Any,
-    out_ch: int,
-    *,
-    stride: int = 1,
-    expand: int = 2,
-    reg: Any = None,
-    name: str = "blk",
-) -> Any:
-    """MobileNetV2 inverted residual block with L2 kernel regularization."""
-    in_ch = int(x.shape[-1])
-    mid_ch = max(in_ch * expand, out_ch)
-    shortcut = x
-
-    if expand > 1:
-        x = layers.Conv2D(
-            mid_ch, 1, padding="same", use_bias=False, kernel_regularizer=reg, name=f"{name}_exp"
-        )(x)
-        x = layers.BatchNormalization(name=f"{name}_exp_bn")(x)
-        x = layers.ReLU(6.0, name=f"{name}_exp_act")(x)
-
-    x = layers.DepthwiseConv2D(
-        3, strides=stride, padding="same", use_bias=False, name=f"{name}_dw"
-    )(x)
-    x = layers.BatchNormalization(name=f"{name}_dw_bn")(x)
-    x = layers.ReLU(6.0, name=f"{name}_dw_act")(x)
-
-    x = layers.Conv2D(
-        out_ch, 1, padding="same", use_bias=False, kernel_regularizer=reg, name=f"{name}_pw"
-    )(x)
-    x = layers.BatchNormalization(name=f"{name}_pw_bn")(x)
-
-    if stride == 1 and in_ch == out_ch:
-        x = layers.Add(name=f"{name}_add")([shortcut, x])
-    return x
-
-
-def build_bent_contact_shadow_net_reg(tf: Any, l2_weight: float = 1e-4) -> Any:
-    """Build regularized `BentContactShadowNet` (195,202 params, L2 + SpatialDropout2D)."""
-    layers = tf.keras.layers
-    reg = tf.keras.regularizers.L2(l2_weight)
-
-    crop_in = tf.keras.Input(shape=(CROP_SIZE, CROP_SIZE, CROP_CHANNELS), dtype="float32", name="crop")
-    phys_in = tf.keras.Input(shape=(PHYS_DIM,), dtype="float32", name="phys")
-
-    x = layers.Conv2D(
-        24, 3, strides=2, padding="same", use_bias=False, kernel_regularizer=reg, name="stem_conv"
-    )(crop_in)
-    x = layers.BatchNormalization(name="stem_bn")(x)
-    x = layers.ReLU(6.0, name="stem_act")(x)
-
-    x = _ds_block_reg(layers, x, 48, stride=2, expand=2, reg=reg, name="s1_down")
-    f16 = _ds_block_reg(layers, x, 48, stride=1, expand=2, reg=reg, name="s1_res")
-
-    x = _ds_block_reg(layers, f16, 80, stride=2, expand=2, reg=reg, name="s2_down")
-    f8 = _ds_block_reg(layers, x, 80, stride=1, expand=2, reg=reg, name="s2_res")
-    f8_reg = layers.SpatialDropout2D(0.12, name="s2_sdrop")(f8)
-
-    x = _ds_block_reg(layers, f8_reg, 128, stride=2, expand=2, reg=reg, name="s3_down")
-    f4 = _ds_block_reg(layers, x, 128, stride=1, expand=2, reg=reg, name="s3_res")
-    f4_reg = layers.SpatialDropout2D(0.12, name="s3_sdrop")(f4)
-
-    f8_up = layers.Conv2D(
-        32, 1, padding="same", use_bias=False, kernel_regularizer=reg, name="mask_f8_proj"
-    )(f8_reg)
-    f8_up = layers.BatchNormalization(name="mask_f8_bn")(f8_up)
-    f8_up = layers.ReLU(6.0, name="mask_f8_act")(f8_up)
-    f8_up = layers.UpSampling2D(size=(2, 2), interpolation="nearest", name="mask_f8_up")(f8_up)
-
-    m_feat = layers.Concatenate(name="mask_fuse")([f16, f8_up])
-    m_feat = layers.DepthwiseConv2D(3, padding="same", use_bias=False, name="mask_dw")(m_feat)
-    m_feat = layers.BatchNormalization(name="mask_dw_bn")(m_feat)
-    m_feat = layers.ReLU(6.0, name="mask_dw_act")(m_feat)
-    m_feat = layers.Conv2D(
-        32, 1, padding="same", use_bias=False, kernel_regularizer=reg, name="mask_pw"
-    )(m_feat)
-    m_feat = layers.BatchNormalization(name="mask_pw_bn")(m_feat)
-    m_feat = layers.ReLU(6.0, name="mask_pw_act")(m_feat)
-    shadow_mask = layers.Conv2D(
-        1, 1, padding="same", activation="sigmoid", kernel_regularizer=reg, name="shadow_mask"
-    )(m_feat)
-
-    vis_avg = layers.GlobalAveragePooling2D(name="vis_gap")(f4_reg)
-    vis_max = layers.GlobalMaxPooling2D(name="vis_gmp")(f4_reg)
-    vis = layers.Concatenate(name="vis_pool")([vis_avg, vis_max])
-    vis = layers.Dropout(0.30, name="vis_drop")(vis)
-    vis = layers.Dense(64, activation="relu", kernel_regularizer=reg, name="vis_fc")(vis)
-
-    ph = layers.Dense(24, activation="relu", kernel_regularizer=reg, name="phys_fc1")(phys_in)
-    ph = layers.Dense(24, activation="relu", kernel_regularizer=reg, name="phys_fc2")(ph)
-
-    m_avg = layers.GlobalAveragePooling2D(name="mask_gap")(shadow_mask)
-    m_max = layers.GlobalMaxPooling2D(name="mask_gmp")(shadow_mask)
-
-    fused = layers.Concatenate(name="head_fuse")([vis, ph, m_avg, m_max])
-    fused = layers.Dense(48, activation="relu", kernel_regularizer=reg, name="head_fc")(fused)
-    fused = layers.Dropout(0.25, name="head_drop")(fused)
-    contact_logit = layers.Dense(
-        1, activation=None, kernel_regularizer=reg, name="contact_logit"
-    )(fused)
-
-    return tf.keras.Model(
-        inputs={"crop": crop_in, "phys": phys_in},
-        outputs={"contact_logit": contact_logit, "shadow_mask": shadow_mask},
-        name="BentContactShadowNet",
-    )
-def build_augmented_dataset_v2(
-    tf: Any,
-    data: Dict[str, np.ndarray],
-    *,
-    batch_size: int = 128,
-    training: bool = True,
-) -> Any:
-    """Create tf.data.Dataset with bent-paper, stage-LED chromaticity/glare, back-lit & black-key weighting."""
-    if not training:
-        return build_augmented_dataset(tf, data, batch_size=batch_size, training=False)
-
-    crops = data["crops"]
-    phys = data["phys"]
-    masks = data["masks"]
-    y = data["y"][:, None]
-    weights = data["weights"].copy()
-
-    # Action 3: Balance pos vs neg 50/50 FIRST, then boost black-key positives (1.35x)
-    # so white-key positives keep full weight while black keys receive extra emphasis.
-    is_blk = (phys[:, 5] > 0.35) | (data.get("is_black_key", np.zeros(len(y), dtype=np.int32)) == 1)
-    pos_mask = data["y"] > 0.5
-    neg_mask = ~pos_mask
-
-    n_pos = max(float(np.sum(weights[pos_mask])), 1.0)
-    n_neg = max(float(np.sum(weights[neg_mask])), 1.0)
-    weights[pos_mask] *= (n_pos + n_neg) / (2.0 * n_pos)
-    weights[neg_mask] *= (n_pos + n_neg) / (2.0 * n_neg)
-    weights[pos_mask & is_blk] *= 1.35
-
-    perm = np.random.default_rng(12345).permutation(len(crops))
-    crops = crops[perm]
-    phys = phys[perm]
-    masks = masks[perm]
-    y = y[perm]
-    weights = weights[perm]
-
-    ds = tf.data.Dataset.from_tensor_slices(
-        (
-            {"crop": crops, "phys": phys},
-            {"contact_logit": y, "shadow_mask": masks},
-            {"contact_logit": weights, "shadow_mask": weights},
-        )
-    )
-
-    grids = _make_tf_spatial_grids(tf)
-    xx = grids["xx"][None, :, :]
-    yy = grids["yy"][None, :, :]
-    xx2 = grids["xx2"][None, :, :]
-    xy = grids["xy"][None, :, :]
-    yy2 = grids["yy2"][None, :, :]
-    core_c = grids["core_canon"][None, :, :]
-    core_z_tpl = grids["core_zoom"][None, :, :]
-    seam_ring_z = grids["seam_ring_zoom"][None, :, :]
-
-    @tf.function
-    def _augment_batch_v2(inputs: Dict[str, Any], targets: Dict[str, Any], sample_w: Dict[str, Any]):
-        crop = inputs["crop"]
-        p = inputs["phys"]
-        y_lbl = targets["contact_logit"]
-        m_tgt = targets["shadow_mask"]
-        B = tf.shape(crop)[0]
-
-        # 1. Horizontal mirror (50%)
-        do_flip = tf.random.uniform([B, 1, 1, 1]) < 0.5
-        crop = tf.where(do_flip, tf.reverse(crop, axis=[2]), crop)
-        m_tgt = tf.where(do_flip, tf.reverse(m_tgt, axis=[2]), m_tgt)
-
-        # 1.5 Random 2D shift (+-3 px on 64x64 crop, p=0.50) via symmetric pad + slice
-        shift_on = tf.random.uniform([]) < 0.50
-        padded_c = tf.pad(crop, [[0, 0], [3, 3], [3, 3], [0, 0]], mode="SYMMETRIC")
-        oy = tf.random.uniform([], 0, 7, dtype=tf.int32)
-        ox = tf.random.uniform([], 0, 7, dtype=tf.int32)
-        shifted_c = padded_c[:, oy : oy + CROP_SIZE, ox : ox + CROP_SIZE, :]
-        crop = tf.cond(shift_on, lambda: shifted_c, lambda: crop)
-
-        # 1.6 Random small peripheral 8x8 cutout outside central contact core (p=0.30)
-        cut_on = tf.cast(tf.random.uniform([B, 1, 1]) < 0.30, tf.float32)
-        ang_c = tf.random.uniform([B, 1, 1], -math.pi, math.pi)
-        rad_c = tf.random.uniform([B, 1, 1], 0.56, 0.88)
-        cx_c = rad_c * tf.cos(ang_c)
-        cy_c = rad_c * tf.sin(ang_c)
-        cut_box = cut_on * tf.cast(
-            tf.logical_and(tf.abs(xx - cx_c) < 0.125, tf.abs(yy - cy_c) < 0.125),
-            tf.float32,
-        )
-
-        rgb = crop[:, :, :, 0:3]
-        sh_op = crop[:, :, :, 3]
-        pen_sh = crop[:, :, :, 4]
-        core_z = crop[:, :, :, 5]
-        seam_g = crop[:, :, :, 6]
-        geom = crop[:, :, :, 7]
-
-        rgb = rgb * (1.0 - cut_box[:, :, :, None]) + 0.50 * cut_box[:, :, :, None]
-        sh_op = sh_op * (1.0 - cut_box)
-        pen_sh = pen_sh * (1.0 - cut_box)
-        core_z = core_z * (1.0 - cut_box)
-        seam_g = seam_g * (1.0 - cut_box)
-
-        # 2. Curved 2nd-order bent-paper residual lighting ramp (65%)
-        ramp_on = tf.cast(tf.random.uniform([B, 1, 1]) < 0.65, tf.float32)
-        c1 = tf.random.uniform([B, 1, 1], -0.10, 0.10)
-        c2 = tf.random.uniform([B, 1, 1], -0.10, 0.10)
-        c3 = tf.random.uniform([B, 1, 1], -0.12, 0.12)
-        c4 = tf.random.uniform([B, 1, 1], -0.08, 0.08)
-        c5 = tf.random.uniform([B, 1, 1], -0.12, 0.12)
-        ramp = ramp_on * (c1 * xx + c2 * yy + c3 * xx2 + c4 * xy + c5 * yy2)
-        rgb = tf.clip_by_value(rgb * (1.0 + ramp[:, :, :, None]), 0.0, 1.0)
-        sh_op = tf.clip_by_value(sh_op - 0.50 * ramp, 0.0, 1.0)
-        core_z = tf.clip_by_value(core_z - 0.28 * ramp, 0.0, 1.0)
-
-        # Action 1: Cool-blue / stage-LED chromaticity & diagonal spotlight glare (40%)
-        led_on = tf.cast(tf.random.uniform([B, 1, 1]) < 0.40, tf.float32)
-        r_gain = tf.random.uniform([B, 1, 1, 1], 0.85, 1.15)
-        g_gain = tf.random.uniform([B, 1, 1, 1], 0.92, 1.08)
-        b_gain = tf.random.uniform([B, 1, 1, 1], 0.88, 1.25)
-        rgb_led = tf.concat(
-            [
-                rgb[:, :, :, 0:1] * r_gain,
-                rgb[:, :, :, 1:2] * g_gain,
-                rgb[:, :, :, 2:3] * b_gain,
-            ],
-            axis=-1,
-        )
-        # Diagonal spotlight glare streak
-        theta_g = tf.random.uniform([B, 1, 1], -math.pi, math.pi)
-        offset_g = tf.random.uniform([B, 1, 1], -0.6, 0.6)
-        width_g = tf.random.uniform([B, 1, 1], 0.18, 0.45)
-        amp_g = tf.random.uniform([B, 1, 1], 0.05, 0.18)
-        proj_g = xx * tf.cos(theta_g) + yy * tf.sin(theta_g) - offset_g
-        glare = led_on * amp_g * tf.exp(-(proj_g * proj_g) / (width_g * width_g))
-        rgb = tf.clip_by_value(
-            rgb * (1.0 - led_on[:, :, :, None]) + rgb_led * led_on[:, :, :, None] + glare[:, :, :, None],
-            0.0,
-            1.0,
-        )
-        sh_op = tf.clip_by_value(sh_op - 0.30 * glare, 0.0, 1.0)
-        core_z = tf.clip_by_value(core_z - 0.22 * glare, 0.0, 1.0)
-
-        # 3. Dark-room exposure (0.25x - 1.4x) + shot noise (70%)
-        dark_on = tf.cast(tf.random.uniform([B, 1, 1]) < 0.70, tf.float32)
-        exp_gain = tf.random.uniform([B, 1, 1], 0.25, 1.40)
-        gamma = tf.random.uniform([B, 1, 1], 0.80, 1.28)
-        rgb_d = tf.clip_by_value(
-            tf.pow(tf.clip_by_value(rgb, 1e-4, 1.0), gamma[:, :, :, None])
-            * (0.72 + 0.28 * exp_gain[:, :, :, None]),
-            0.0,
-            1.0,
-        )
-        rgb = rgb * (1.0 - dark_on[:, :, :, None]) + rgb_d * dark_on[:, :, :, None]
-        noise_std = dark_on * tf.clip_by_value(0.011 / tf.sqrt(exp_gain), 0.006, 0.038)
-        rgb = tf.clip_by_value(rgb + tf.random.normal(tf.shape(rgb)) * noise_std[:, :, :, None], 0.0, 1.0)
-        sh_op = tf.clip_by_value(sh_op + tf.random.normal(tf.shape(sh_op)) * (noise_std * 0.8), 0.0, 1.0)
-        core_z = tf.clip_by_value(core_z + tf.random.normal(tf.shape(core_z)) * (noise_std * 0.8), 0.0, 1.0)
-        pen_sh = tf.clip_by_value(pen_sh + tf.random.normal(tf.shape(pen_sh)) * (noise_std * 0.5), 0.0, 1.0)
-        seam_g = tf.clip_by_value(seam_g + tf.random.normal(tf.shape(seam_g)) * (noise_std * 0.5), 0.0, 1.0)
-
-        is_pos = tf.reshape(y_lbl[:, 0] > 0.5, [B])
-
-        # 4. Synthetic hard-negative hover shadows on negatives (45%)
-        hover_on = tf.cast(
-            tf.logical_and(tf.logical_not(is_pos), tf.random.uniform([B]) < 0.45),
-            tf.float32,
-        )
-        h_3d = hover_on[:, None, None]
-        h_4d = hover_on[:, None, None, None]
-        angle = tf.random.uniform([B, 1, 1], -math.pi, math.pi)
-        shift_r = tf.random.uniform([B, 1, 1], 0.24, 0.62)
-        dx = shift_r * tf.cos(angle)
-        dy = shift_r * tf.sin(angle)
-        sigma_h = tf.random.uniform([B, 1, 1], 0.24, 0.42)
-        strength = tf.random.uniform([B, 1, 1], 0.22, 0.50)
-        hover_c = strength * tf.exp(
-            -(((xx - 0.65 * dx) ** 2 + (yy + 0.08 - 0.65 * dy) ** 2) / (sigma_h * sigma_h))
-        )
-        hover_z = strength * tf.exp(
-            -(((xx - dx) ** 2 + (yy - 0.10 - dy) ** 2) / ((sigma_h * 1.45) ** 2))
-        )
-        sh_op_h = tf.clip_by_value(sh_op * (1.0 - 0.42 * core_c) + hover_c, 0.0, 1.0)
-        core_z_h = tf.clip_by_value(core_z * (1.0 - 0.55 * core_z_tpl) + hover_z, 0.0, 1.0)
-        rgb_h = tf.clip_by_value(rgb * (1.0 - 0.45 * hover_c[:, :, :, None]) + 0.18 * core_c[:, :, :, None], 0.0, 1.0)
-        pen_sh_h = tf.clip_by_value(pen_sh * 0.55, 0.0, 1.0)
-        seam_g_h = tf.clip_by_value(seam_g * 0.48, 0.0, 1.0)
-
-        sh_op = sh_op * (1.0 - h_3d) + sh_op_h * h_3d
-        core_z = core_z * (1.0 - h_3d) + core_z_h * h_3d
-        rgb = rgb * (1.0 - h_4d) + rgb_h * h_4d
-        pen_sh = pen_sh * (1.0 - h_3d) + pen_sh_h * h_3d
-        seam_g = seam_g * (1.0 - h_3d) + seam_g_h * h_3d
-
-        p_h = tf.stack(
-            [
-                tf.clip_by_value(p[:, 0] * 0.58, 0.0, 1.0),
-                tf.clip_by_value(p[:, 1] * 0.55, 0.0, 1.0),
-                tf.clip_by_value(p[:, 2] + 0.14, 0.0, 1.0),
-                tf.clip_by_value(p[:, 3] - 0.10, -1.0, 1.0),
-                tf.clip_by_value(p[:, 4] * 0.52, 0.0, 1.0),
-                p[:, 5],
-            ],
-            axis=-1,
-        )
-        p = p * (1.0 - hover_on[:, None]) + p_h * hover_on[:, None]
-
-        # 5. Synthetic 0mm sharp contact-shadow reinforcement on positives (35%)
-        pos_on = tf.cast(
-            tf.logical_and(is_pos, tf.random.uniform([B]) < 0.35),
-            tf.float32,
-        )
-        boost = pos_on[:, None, None] * tf.random.uniform([B, 1, 1], 0.08, 0.22)
-        sh_op = tf.clip_by_value(sh_op + boost * core_c, 0.0, 1.0)
-        core_z = tf.clip_by_value(core_z + boost * 1.10 * core_z_tpl, 0.0, 1.0)
-        pen_sh = tf.clip_by_value(pen_sh + boost * 0.80 * core_c, 0.0, 1.0)
-        seam_g = tf.clip_by_value(seam_g + boost * 1.15 * seam_ring_z, 0.0, 1.0)
-        rgb = tf.clip_by_value(rgb * (1.0 - 0.40 * boost[:, :, :, None] * core_c[:, :, :, None]), 0.0, 1.0)
-        b_1d = boost[:, 0, 0]
-        p = tf.stack(
-            [
-                tf.clip_by_value(p[:, 0] + b_1d * 0.55, 0.0, 1.0),
-                tf.clip_by_value(p[:, 1] + b_1d * 0.45, 0.0, 1.0),
-                tf.clip_by_value(p[:, 2] - b_1d * 0.42, 0.0, 1.0),
-                tf.clip_by_value(p[:, 3] + b_1d * 0.38, -1.0, 1.0),
-                tf.clip_by_value(p[:, 4] + b_1d * 0.55, 0.0, 1.0),
-                p[:, 5],
-            ],
-            axis=-1,
-        )
-
-        # Action 2: Back-lit / proximal-shadow contact augmentation on positives (25%)
-        backlit_on = tf.cast(
-            tf.logical_and(is_pos, tf.random.uniform([B]) < 0.25),
-            tf.float32,
-        )
-        bl_boost = backlit_on[:, None, None] * tf.random.uniform([B, 1, 1], 0.08, 0.18)
-        prox_ring = tf.exp(-(((xx / 0.55) ** 2 + ((yy - 0.42) / 0.32) ** 2)))
-        core_z = tf.clip_by_value(core_z * (1.0 - 0.35 * backlit_on[:, None, None]) + 0.55 * bl_boost * prox_ring, 0.0, 1.0)
-        seam_g = tf.clip_by_value(seam_g + 0.70 * bl_boost * seam_ring_z, 0.0, 1.0)
-        pen_sh = tf.clip_by_value(pen_sh + 0.45 * bl_boost * prox_ring, 0.0, 1.0)
-        bl_1d = bl_boost[:, 0, 0]
-        p = tf.stack(
-            [
-                p[:, 0],
-                tf.clip_by_value(p[:, 1] + bl_1d * 0.25, 0.0, 1.0),
-                tf.clip_by_value(p[:, 2] + bl_1d, 0.0, 1.0),
-                tf.clip_by_value(p[:, 3] - bl_1d * 0.45, -1.0, 1.0),
-                tf.clip_by_value(p[:, 4] + bl_1d * 0.45, 0.0, 1.0),
-                p[:, 5],
-            ],
-            axis=-1,
-        )
-
-        p = p + tf.random.normal(tf.shape(p), stddev=0.020)
-
-        crop_out = tf.stack(
-            [rgb[:, :, :, 0], rgb[:, :, :, 1], rgb[:, :, :, 2], sh_op, pen_sh, core_z, seam_g, geom],
-            axis=-1,
-        )
-        return (
-            {"crop": crop_out, "phys": p},
-            {"contact_logit": y_lbl, "shadow_mask": m_tgt},
-            sample_w,
-        )
-
-    ds = ds.shuffle(len(crops), reshuffle_each_iteration=True)
-    ds = ds.batch(batch_size, drop_remainder=False)
-    ds = ds.map(_augment_batch_v2, num_parallel_calls=tf.data.AUTOTUNE)
-    ds = ds.prefetch(tf.data.AUTOTUNE)
-    return ds
-
-
-def fit_weighted_temperature_and_threshold(
-    val_logits: np.ndarray,
-    val_y: np.ndarray,
-    val_weights: np.ndarray,
-    *,
-    n_1815: Optional[int] = None,
-) -> Tuple[float, float, float, Dict[str, float]]:
-    """Fit post-hoc Platt calibration `(T, logit_bias)` minimizing weighted NLL + HoverFPR-safe threshold."""
-    logits = np.asarray(val_logits, dtype=np.float64).ravel()
-    y = (np.asarray(val_y).ravel() > 0.5).astype(np.float64)
-    w = np.asarray(val_weights, dtype=np.float64).ravel()
-    w = w / max(float(np.mean(w)), 1e-9)
-
-    best_T = 1.0
-    best_bias = 0.0
-    best_nll = float("inf")
-    for T in np.linspace(0.45, 2.8, 48):
-        for bias in np.linspace(-4.0, 4.5, 171):
-            probs = np.clip(_sigmoid((logits + bias) / T), 1e-6, 1.0 - 1e-6)
-            nll = -float(np.mean(w * (y * np.log(probs) + (1.0 - y) * np.log(1.0 - probs))))
-            if nll < best_nll:
-                best_nll = nll
-                best_T = float(T)
-                best_bias = float(bias)
-
-    cal_probs = _sigmoid((logits + best_bias) / best_T)
-    split_idx = int(n_1815) if (n_1815 is not None and 0 < int(n_1815) < len(y)) else len(y)
-    has_stage = split_idx < len(y)
-
-    best_thr = 0.5
-    best_obj = -1e9
-    best_metrics = compute_binary_metrics(y[:split_idx], cal_probs[:split_idx], 0.5)
-    for thr in np.linspace(0.25, 0.75, 101):
-        m_1815 = compute_binary_metrics(y[:split_idx], cal_probs[:split_idx], float(thr))
-        if has_stage:
-            m_stage = compute_binary_metrics(y[split_idx:], cal_probs[split_idx:], float(thr))
-            obj = (
-                0.70 * m_1815["f1"]
-                + 0.30 * m_stage["f1"]
-                - 0.60 * max(0.0, m_1815["hover_fpr"] - 0.040)
-                - 0.35 * max(0.0, m_stage["hover_fpr"] - 0.100)
-            )
-        else:
-            obj = m_1815["f1"] - 0.60 * max(0.0, m_1815["hover_fpr"] - 0.045)
-        if obj > best_obj:
-            best_obj = obj
-            best_thr = float(thr)
-            best_metrics = m_1815
-
-    return best_T, best_bias, best_thr, best_metrics
-
-
 def _concat_splits(splits: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
-    non_empty = [s for s in splits if len(s["y"]) > 0]
+    non_empty = [s for s in splits if len(s.get("y", [])) > 0]
+    if not non_empty:
+        return empty_dataset_dict()
     keys = non_empty[0].keys()
     return {k: np.concatenate([s[k] for s in non_empty], axis=0) for k in keys}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v2.2 on Colab A100")
+    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v3.0 on Colab A100")
     parser.add_argument("--npz-path", type=Path, default=DEFAULT_NPZ_PATH)
     parser.add_argument("--live-train-session-dir", type=Path, default=DEFAULT_LIVE_TRAIN_SESSION_DIR)
     parser.add_argument("--stage-session-dir", type=Path, default=DEFAULT_STAGE_SESSION_DIR)
@@ -1741,9 +1364,18 @@ def main() -> int:
         seed=args.seed + 4,
     )
 
-    train_data = _concat_splits([train_npz, live_163636, live_163636])
+    train_data = _concat_splits([train_npz, live_163636])
+    source_domain = np.concatenate(
+        [
+            np.zeros(len(train_npz["y"]), dtype=np.int32),
+            np.ones(len(live_163636["y"]), dtype=np.int32),
+        ],
+        axis=0,
+    )
     val_1815_all = _concat_splits([val_1815_flat, val_1815_arch])
     val_multi_all = _concat_splits([val_1815_flat, val_1815_arch, val_stage_blue])
+    if len(train_data["y"]) == 0 or len(val_1815_all["y"]) == 0:
+        raise RuntimeError("Empty training or 1815 validation dataset")
 
     print(
         f"[Pool] Combined train N={len(train_data['y'])} "
@@ -1751,23 +1383,43 @@ def main() -> int:
         f"val_1815={len(val_1815_all['y'])}, val_stage_blue_unseen={len(val_stage_blue['y'])}"
     )
 
-    train_ds = build_augmented_dataset_v2(tf, train_data, batch_size=args.batch_size, training=True)
-    val_1815_ds = build_augmented_dataset_v2(tf, val_1815_all, batch_size=args.batch_size, training=False)
+    base_train_w = compute_domain_balanced_weights(train_data, source_domain=source_domain)
+    train_ds = build_augmented_dataset_v3(
+        tf,
+        train_data,
+        batch_size=args.batch_size,
+        training=True,
+        override_weights=base_train_w,
+    )
+    val_1815_ds = build_augmented_dataset_v3(tf, val_1815_all, batch_size=args.batch_size, training=False)
     has_stage_val = (
         len(val_stage_blue["y"]) >= 20
         and int((val_stage_blue["y"] > 0.5).sum()) >= 10
         and int((val_stage_blue["y"] <= 0.5).sum()) >= 10
     )
     val_stage_ds = (
-        build_augmented_dataset_v2(tf, val_stage_blue, batch_size=args.batch_size, training=False)
+        build_augmented_dataset_v3(tf, val_stage_blue, batch_size=args.batch_size, training=False)
         if len(val_stage_blue["y"]) > 0
         else None
     )
 
+    is_blk_1815 = (val_1815_all["is_black_key"] == 1) | (val_1815_all["phys"][:, 5] >= 0.5)
+    is_blk_stage = (
+        (val_stage_blue["is_black_key"] == 1) | (val_stage_blue["phys"][:, 5] >= 0.5)
+        if len(val_stage_blue["y"]) > 0
+        else np.zeros((0,), dtype=bool)
+    )
+    is_blk_multi = np.concatenate([is_blk_1815, is_blk_stage], axis=0)
+    has_black_val = (
+        int(np.sum(is_blk_multi)) >= 20
+        and int(np.sum((val_multi_all["y"] > 0.5) & is_blk_multi)) >= 5
+        and int(np.sum((val_multi_all["y"] <= 0.5) & is_blk_multi)) >= 5
+    )
+
     with tf.device(device_str):
-        model = build_bent_contact_shadow_net_reg(tf, l2_weight=1e-4)
+        model = build_bent_contact_shadow_net_v3(tf, l2_weight=1e-4)
         total_params = int(model.count_params())
-        print(f"[Model] BentContactShadowNet (reg) total_params = {total_params:,}")
+        print(f"[Model] BentContactShadowNet v3.0 total_params = {total_params:,}")
 
         steps_per_epoch = max(1, math.ceil(len(train_data["y"]) / float(args.batch_size)))
         warmup_steps = steps_per_epoch * 3
@@ -1792,20 +1444,13 @@ def main() -> int:
             clipnorm=1.0,
         )
 
-        def mask_bce_mse_loss(y_true: Any, y_pred: Any) -> Any:
-            bce = tf.keras.losses.binary_crossentropy(y_true, y_pred)
-            mse = tf.reduce_mean(tf.square(y_true - y_pred), axis=-1)
-            return tf.reduce_mean(0.65 * bce + 1.50 * mse, axis=[1, 2])
-
         model.compile(
             optimizer=optimizer,
             loss={
-                "contact_logit": tf.keras.losses.BinaryCrossentropy(
-                    from_logits=True, label_smoothing=0.05
-                ),
-                "shadow_mask": mask_bce_mse_loss,
+                "contact_logit": make_focal_contact_loss(tf, gamma=1.5, label_smoothing=0.03),
+                "shadow_mask": make_mask_soft_dice_bce_loss(tf),
             },
-            loss_weights={"contact_logit": 1.0, "shadow_mask": 0.45},
+            loss_weights={"contact_logit": 1.0, "shadow_mask": 0.50},
             weighted_metrics={
                 "contact_logit": [
                     tf.keras.metrics.AUC(curve="ROC", from_logits=True, name="auroc"),
@@ -1826,7 +1471,9 @@ def main() -> int:
         }
         n_f = len(val_1815_flat["y"])
 
-        def _eval_weights(w_list: Optional[List[np.ndarray]]) -> Tuple[Dict[str, float], float, float, float]:
+        def _eval_weights(
+            w_list: Optional[List[np.ndarray]],
+        ) -> Tuple[Dict[str, float], float, float, Optional[float], Optional[float], float]:
             if w_list is not None:
                 model.set_weights(w_list)
             preds_1815 = model.predict(val_1815_ds, verbose=0)
@@ -1834,12 +1481,25 @@ def main() -> int:
             m_1815 = compute_binary_metrics(val_1815_all["y"], probs_1815, threshold=0.5)
             auc_flat = compute_auroc(val_1815_flat["y"], probs_1815[:n_f])
             auc_arch = compute_auroc(val_1815_arch["y"], probs_1815[n_f:])
-            auc_stage = 0.0
+            auc_stage: Optional[float] = None
+            probs_st = np.zeros((0,), dtype=np.float64)
             if val_stage_ds is not None and has_stage_val:
                 preds_st = model.predict(val_stage_ds, verbose=0)
                 probs_st = _sigmoid(preds_st["contact_logit"].ravel())
                 auc_stage = compute_auroc(val_stage_blue["y"], probs_st)
-            return m_1815, auc_flat, auc_arch, auc_stage
+            auc_blk: Optional[float] = None
+            if has_black_val:
+                probs_comb = np.concatenate([probs_1815, probs_st], axis=0) if len(probs_st) > 0 else probs_1815
+                y_comb = val_multi_all["y"] if len(probs_st) > 0 else val_1815_all["y"]
+                blk_comb = is_blk_multi if len(probs_st) > 0 else is_blk_1815
+                auc_blk = compute_auroc(y_comb[blk_comb], probs_comb[blk_comb])
+            score = compute_multidomain_selection_score(
+                auc_flat=auc_flat,
+                auc_arch=auc_arch,
+                auc_black=auc_blk,
+                auc_stage=auc_stage,
+            )
+            return m_1815, auc_flat, auc_arch, auc_blk, auc_stage, score
 
         class _ValCallback(tf.keras.callbacks.Callback):
             def on_epoch_begin(self, epoch: int, logs: Any = None) -> None:
@@ -1867,24 +1527,33 @@ def main() -> int:
                 tr_loss = float(logs.get("loss", 0.0))
                 raw_weights = [w.copy() for w in self.model.get_weights()]
 
-                m_raw, flat_raw, arch_raw, st_raw = _eval_weights(None)
-                score_raw = (0.70 * m_raw["auroc"] + 0.30 * st_raw) if has_stage_val else m_raw["auroc"]
-                qual_raw = (m_raw["auroc"] >= 0.975) and ((not has_stage_val) or st_raw >= 0.82)
+                m_raw, flat_raw, arch_raw, blk_raw, st_raw, score_raw = _eval_weights(None)
+                qual_raw = (m_raw["auroc"] >= 0.975) and ((st_raw is None) or st_raw >= 0.85)
 
                 chosen_w = raw_weights
-                chosen_m, chosen_flat, chosen_arch, chosen_st = m_raw, flat_raw, arch_raw, st_raw
+                chosen_m, chosen_flat, chosen_arch, chosen_blk, chosen_st = (
+                    m_raw,
+                    flat_raw,
+                    arch_raw,
+                    blk_raw,
+                    st_raw,
+                )
                 chosen_score, chosen_qual, chosen_ema = score_raw, qual_raw, False
 
                 if state["ema_weights"] is not None:
-                    m_ema, flat_ema, arch_ema, st_ema = _eval_weights(state["ema_weights"])
-                    score_ema = (0.70 * m_ema["auroc"] + 0.30 * st_ema) if has_stage_val else m_ema["auroc"]
-                    qual_ema = (m_ema["auroc"] >= 0.975) and ((not has_stage_val) or st_ema >= 0.82)
+                    m_ema, flat_ema, arch_ema, blk_ema, st_ema, score_ema = _eval_weights(state["ema_weights"])
+                    qual_ema = (m_ema["auroc"] >= 0.975) and ((st_ema is None) or st_ema >= 0.85)
                     ema_wins = (qual_ema and not qual_raw) or (qual_ema == qual_raw and score_ema >= score_raw)
                     if ema_wins:
                         chosen_w = [w.copy() for w in state["ema_weights"]]
-                        chosen_m, chosen_flat, chosen_arch, chosen_st = m_ema, flat_ema, arch_ema, st_ema
+                        chosen_m, chosen_flat, chosen_arch, chosen_blk, chosen_st = (
+                            m_ema,
+                            flat_ema,
+                            arch_ema,
+                            blk_ema,
+                            st_ema,
+                        )
                         chosen_score, chosen_qual, chosen_ema = score_ema, qual_ema, True
-                    # Restore raw weights before next training epoch
                     self.model.set_weights(raw_weights)
 
                 dt_ep = time.perf_counter() - state["t_ep"]
@@ -1900,23 +1569,45 @@ def main() -> int:
                     state["best_epoch"] = ep
                     state["ema_used"] = chosen_ema
                     marker = " *BEST(EMA)*" if chosen_ema else " *BEST*"
+                st_str = f"{chosen_st:.4f}" if chosen_st is not None else "n/a"
+                blk_str = f"{chosen_blk:.4f}" if chosen_blk is not None else "n/a"
                 if ep == 1 or ep % 2 == 0 or ep == args.epochs or marker:
                     print(
                         f"Epoch {ep:02d}/{args.epochs} ({dt_ep:4.2f}s) | loss={tr_loss:.4f} | "
-                        f"1815_AUROC={chosen_m['auroc']:.4f} (flat={chosen_flat:.4f}, arch={chosen_arch:.4f}) | "
-                        f"stage_AUROC={chosen_st:.4f} | F1_1815={chosen_m['f1']:.4f} | "
+                        f"score={chosen_score:.4f} (flat={chosen_flat:.4f}, arch={chosen_arch:.4f}, "
+                        f"blk={blk_str}, stage={st_str}) | F1_1815={chosen_m['f1']:.4f} | "
                         f"FPR={chosen_m['hover_fpr']*100:.2f}%{marker}",
                         flush=True,
                     )
 
         t_train0 = time.perf_counter()
+        epochs_phase1 = max(2, args.epochs // 2) if args.epochs > 4 else args.epochs
         model.fit(
             train_ds,
-            epochs=args.epochs,
+            epochs=epochs_phase1,
             verbose=0,
             shuffle=False,
             callbacks=[_ValCallback()],
         )
+        if epochs_phase1 < args.epochs:
+            mined_w = mine_hard_negative_hover_weights(
+                tf, model, train_data, base_train_w, batch_size=max(128, args.batch_size)
+            )
+            train_ds_mined = build_augmented_dataset_v3(
+                tf,
+                train_data,
+                batch_size=args.batch_size,
+                training=True,
+                override_weights=mined_w,
+            )
+            model.fit(
+                train_ds_mined,
+                initial_epoch=epochs_phase1,
+                epochs=args.epochs,
+                verbose=0,
+                shuffle=False,
+                callbacks=[_ValCallback()],
+            )
         train_elapsed = time.perf_counter() - t_train0
         best_epoch = int(state["best_epoch"])
         if state["best_weights"] is not None:
@@ -1926,14 +1617,14 @@ def main() -> int:
     int8_path = args.models_dir / "bent_contact_shadow_int8.tflite"
     meta_path = args.models_dir / "bent_contact_shadow_meta.json"
 
-    rep_crops = np.concatenate(
-        [train_npz["crops"][:130], live_163636["crops"][:40], val_1815_flat["crops"][:50]],
-        axis=0,
-    )
-    rep_phys = np.concatenate(
-        [train_npz["phys"][:130], live_163636["phys"][:40], val_1815_flat["phys"][:50]],
-        axis=0,
-    )
+    # Representative dataset strictly from training data (ZERO validation leakage!)
+    rep_rng = np.random.default_rng(args.seed + 99)
+    n_rep_npz = min(160, len(train_npz["crops"]))
+    n_rep_live = min(60, len(live_163636["crops"]))
+    sel_npz = rep_rng.choice(len(train_npz["crops"]), size=n_rep_npz, replace=False) if n_rep_npz > 0 else np.zeros((0,), dtype=np.int64)
+    sel_live = rep_rng.choice(len(live_163636["crops"]), size=n_rep_live, replace=False) if n_rep_live > 0 else np.zeros((0,), dtype=np.int64)
+    rep_crops = np.concatenate([train_npz["crops"][sel_npz], live_163636["crops"][sel_live]], axis=0)
+    rep_phys = np.concatenate([train_npz["phys"][sel_npz], live_163636["phys"][sel_live]], axis=0)
     export_info = export_tflite_models(tf, model, rep_crops, rep_phys, fp32_path, int8_path)
 
     # Post-export CPU LiteRT evaluation across all validation domains
@@ -1956,7 +1647,7 @@ def main() -> int:
         val_masks_stage = np.zeros((0, MASK_SIZE, MASK_SIZE, 1), dtype=np.float32)
         val_logits_stage_i8 = np.zeros((0,), dtype=np.float32)
 
-    # Weighted multi-domain Platt calibration (1815 80% weight, stage_blue 20% weight)
+    # Weighted multi-domain global + per-key Platt calibration (1815 80% weight, stage_blue 20% weight)
     n_1815 = len(val_1815_all["y"])
     n_stage = len(val_stage_blue["y"])
     cal_logits = np.concatenate([val_logits_1815, val_logits_stage], axis=0)
@@ -1968,39 +1659,92 @@ def main() -> int:
     else:
         cal_w = np.ones(n_1815, dtype=np.float64)
 
-    temp_T, logit_bias, opt_thr, _ = fit_weighted_temperature_and_threshold(
-        cal_logits, cal_y, cal_w, n_1815=n_1815
+    multi_phys_dark = val_multi_all["phys"][:, 5] >= 0.5
+    fit_dark_mask = multi_phys_dark if int(np.sum(multi_phys_dark)) >= 25 else is_blk_multi
+    cal = fit_per_key_calibration_and_thresholds(
+        cal_logits, cal_y, cal_w, fit_dark_mask, n_1815=n_1815
     )
 
+    temp_T = float(cal["temperature"])
+    logit_bias = float(cal["logit_bias"])
+    opt_thr = float(cal["threshold"])
+    t_white = float(cal["temperature_white"])
+    b_white = float(cal["logit_bias_white"])
+    thr_white = float(cal["threshold_white"])
+    t_black = float(cal["temperature_black"])
+    b_black = float(cal["logit_bias_black"])
+    thr_black = float(cal["threshold_black"])
+
     n_f = len(val_1815_flat["y"])
-    probs_1815 = _sigmoid((val_logits_1815 + logit_bias) / temp_T)
-    probs_1815_i8 = _sigmoid((val_logits_1815_i8 + logit_bias) / temp_T)
-    m_cal_all = compute_binary_metrics(val_1815_all["y"], probs_1815, opt_thr)
-    m_cal_flat = compute_binary_metrics(val_1815_flat["y"], probs_1815[:n_f], opt_thr)
-    m_cal_arch = compute_binary_metrics(val_1815_arch["y"], probs_1815[n_f:], opt_thr)
-    m_int8_flat = compute_binary_metrics(val_1815_flat["y"], probs_1815_i8[:n_f], opt_thr)
-    m_int8_arch = compute_binary_metrics(val_1815_arch["y"], probs_1815_i8[n_f:], opt_thr)
+    probs_multi = cal["probs_per_key"]
+    probs_1815 = probs_multi[:n_1815]
+    probs_stage = probs_multi[n_1815:] if n_stage > 0 else np.zeros((0,), dtype=np.float64)
 
-    probs_stage = _sigmoid((val_logits_stage + logit_bias) / temp_T) if n_stage > 0 else np.zeros((0,))
-    probs_stage_i8 = _sigmoid((val_logits_stage_i8 + logit_bias) / temp_T) if n_stage > 0 else np.zeros((0,))
-    m_stage = compute_binary_metrics(val_stage_blue["y"], probs_stage, opt_thr) if n_stage > 0 else {}
-    m_stage_i8 = compute_binary_metrics(val_stage_blue["y"], probs_stage_i8, opt_thr) if n_stage > 0 else {}
+    dark_1815 = val_1815_all["phys"][:, 5] >= 0.5
+    dark_stage = val_stage_blue["phys"][:, 5] >= 0.5 if n_stage > 0 else np.zeros((0,), dtype=bool)
+    probs_1815_i8 = np.where(
+        dark_1815,
+        _sigmoid((val_logits_1815_i8 + b_black) / t_black),
+        _sigmoid((val_logits_1815_i8 + b_white) / t_white),
+    )
+    probs_stage_i8 = (
+        np.where(
+            dark_stage,
+            _sigmoid((val_logits_stage_i8 + b_black) / t_black),
+            _sigmoid((val_logits_stage_i8 + b_white) / t_white),
+        )
+        if n_stage > 0
+        else np.zeros((0,), dtype=np.float64)
+    )
 
-    # White-key vs Black-key breakdown across combined validation pool
-    probs_multi = np.concatenate([probs_1815, probs_stage], axis=0)
-    is_blk_multi = (val_multi_all["is_black_key"] == 1) | (val_multi_all["phys"][:, 5] > 0.45)
-    m_white = compute_binary_metrics(val_multi_all["y"][~is_blk_multi], probs_multi[~is_blk_multi], opt_thr)
-    m_black = (
-        compute_binary_metrics(val_multi_all["y"][is_blk_multi], probs_multi[is_blk_multi], opt_thr)
-        if int(is_blk_multi.sum()) > 0
+    m_cal_all = compute_binary_metrics_per_key(val_1815_all["y"], probs_1815, dark_1815, thr_white, thr_black)
+    m_cal_flat = compute_binary_metrics_per_key(
+        val_1815_flat["y"], probs_1815[:n_f], dark_1815[:n_f], thr_white, thr_black
+    )
+    m_cal_arch = compute_binary_metrics_per_key(
+        val_1815_arch["y"], probs_1815[n_f:], dark_1815[n_f:], thr_white, thr_black
+    )
+    m_int8_flat = compute_binary_metrics_per_key(
+        val_1815_flat["y"], probs_1815_i8[:n_f], dark_1815[:n_f], thr_white, thr_black
+    )
+    m_int8_arch = compute_binary_metrics_per_key(
+        val_1815_arch["y"], probs_1815_i8[n_f:], dark_1815[n_f:], thr_white, thr_black
+    )
+
+    m_stage = (
+        compute_binary_metrics_per_key(val_stage_blue["y"], probs_stage, dark_stage, thr_white, thr_black)
+        if n_stage > 0
+        else {}
+    )
+    m_stage_i8 = (
+        compute_binary_metrics_per_key(val_stage_blue["y"], probs_stage_i8, dark_stage, thr_white, thr_black)
+        if n_stage > 0
         else {}
     )
 
-    pos_mask_peak = float(np.mean(np.max(val_masks_1815[val_1815_all["y"] > 0.5], axis=(1, 2, 3))))
-    neg_mask_peak = float(np.mean(np.max(val_masks_1815[val_1815_all["y"] <= 0.5], axis=(1, 2, 3))))
+    m_white = (
+        compute_binary_metrics(val_multi_all["y"][~is_blk_multi], probs_multi[~is_blk_multi], thr_white)
+        if int(np.sum(~is_blk_multi)) > 0
+        else {}
+    )
+    m_black = (
+        compute_binary_metrics(val_multi_all["y"][is_blk_multi], probs_multi[is_blk_multi], thr_black)
+        if int(np.sum(is_blk_multi)) > 0
+        else {}
+    )
+
+    pos_1815 = val_1815_all["y"] > 0.5
+    neg_1815 = ~pos_1815
+    pos_mask_peak = float(np.mean(np.max(val_masks_1815[pos_1815], axis=(1, 2, 3)))) if np.any(pos_1815) else 0.0
+    neg_mask_peak = float(np.mean(np.max(val_masks_1815[neg_1815], axis=(1, 2, 3)))) if np.any(neg_1815) else 0.0
 
     print("-" * 72)
-    print(f"[Calibration:LiteRT] Best epoch={best_epoch}, T={temp_T:.3f}, bias={logit_bias:.3f}, thr={opt_thr:.3f}")
+    print(
+        f"[Calibration:LiteRT] Best epoch={best_epoch} | "
+        f"Global(T={temp_T:.3f}, bias={logit_bias:.3f}, thr={opt_thr:.3f}) | "
+        f"White(T={t_white:.3f}, bias={b_white:.3f}, thr={thr_white:.3f}) | "
+        f"Black(T={t_black:.3f}, bias={b_black:.3f}, thr={thr_black:.3f})"
+    )
     print(
         f"  Held-out 1815 ALL (FP32): AUROC={m_cal_all['auroc']:.4f} | F1={m_cal_all['f1']:.4f} | "
         f"Acc={m_cal_all['accuracy']*100:.2f}% | HoverFPR={m_cal_all['hover_fpr']*100:.2f}%"
@@ -2030,10 +1774,11 @@ def main() -> int:
             f"  Stage Blue 145311 (INT8): AUROC={m_stage_i8['auroc']:.4f} | F1={m_stage_i8['f1']:.4f} | "
             f"Prec={m_stage_i8['precision']:.4f} | Rec={m_stage_i8['recall']:.4f} | FPR={m_stage_i8['hover_fpr']*100:.2f}%"
         )
-    print(
-        f"  White Keys (multi, FP32): N={int((~is_blk_multi).sum())} | AUROC={m_white['auroc']:.4f} | "
-        f"F1={m_white['f1']:.4f} | FPR={m_white['hover_fpr']*100:.2f}%"
-    )
+    if m_white:
+        print(
+            f"  White Keys (multi, FP32): N={int((~is_blk_multi).sum())} | AUROC={m_white['auroc']:.4f} | "
+            f"F1={m_white['f1']:.4f} | FPR={m_white['hover_fpr']*100:.2f}%"
+        )
     if m_black:
         print(
             f"  Black Keys (multi, FP32): N={int(is_blk_multi.sum())} | AUROC={m_black['auroc']:.4f} | "
@@ -2056,7 +1801,7 @@ def main() -> int:
 
     meta: Dict[str, Any] = {
         "version": MODEL_VERSION,
-        "architecture": "BentContactShadowNet",
+        "architecture": "BentContactShadowNet-v3.0",
         "params": total_params,
         "device": device_label,
         "tf_device": device_str,
@@ -2081,6 +1826,13 @@ def main() -> int:
         "temperature": round(temp_T, 4),
         "logit_bias": round(logit_bias, 4),
         "threshold": round(opt_thr, 4),
+        "temperature_white": round(t_white, 4),
+        "logit_bias_white": round(b_white, 4),
+        "threshold_white": round(thr_white, 4),
+        "temperature_black": round(t_black, 4),
+        "logit_bias_black": round(b_black, 4),
+        "threshold_black": round(thr_black, 4),
+        "dark_key_phys_threshold": 0.5,
         "channel_names": list(CHANNEL_NAMES),
         "phys_feature_names": list(PHYS_FEATURE_NAMES),
         "crop_shape": [CROP_SIZE, CROP_SIZE, CROP_CHANNELS],

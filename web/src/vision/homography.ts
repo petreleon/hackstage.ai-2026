@@ -35,8 +35,20 @@ export function mul3x3(A: Mat3, B: Mat3): Mat3 {
   return C;
 }
 
+/** Determinant of a row-major 3x3 matrix. */
+function det3x3(H: Mat3): number {
+  return (
+    H[0] * (H[4] * H[8] - H[5] * H[7]) -
+    H[1] * (H[3] * H[8] - H[5] * H[6]) +
+    H[2] * (H[3] * H[7] - H[4] * H[6])
+  );
+}
+
 /** Invert a row-major 3x3 matrix using cofactors; returns null if singular. */
 export function invert3x3(H: Mat3): Mat3 | null {
+  for (let idx = 0; idx < 9; idx++) {
+    if (!Number.isFinite(H[idx])) return null;
+  }
   const a = H[0], b = H[1], c = H[2];
   const d = H[3], e = H[4], f = H[5];
   const g = H[6], h = H[7], i = H[8];
@@ -68,12 +80,40 @@ export function invert3x3(H: Mat3): Mat3 | null {
 
 /** Project a 2D point (x, y) through row-major homography H. */
 export function applyHomography(H: Mat3, x: number, y: number): Pt2 {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return { x: 0, y: 0 };
+  }
   const w = H[6] * x + H[7] * y + H[8];
-  const invW = Math.abs(w) > 1e-12 ? 1.0 / w : 0.0;
-  return {
-    x: (H[0] * x + H[1] * y + H[2]) * invW,
-    y: (H[3] * x + H[4] * y + H[5]) * invW,
-  };
+  if (!Number.isFinite(w) || Math.abs(w) <= 1e-12) {
+    return { x: 0, y: 0 };
+  }
+  const invW = 1.0 / w;
+  const px = (H[0] * x + H[1] * y + H[2]) * invW;
+  const py = (H[3] * x + H[4] * y + H[5]) * invW;
+  if (!Number.isFinite(px) || !Number.isFinite(py)) {
+    return { x: 0, y: 0 };
+  }
+  return { x: px, y: py };
+}
+
+/** Check that H is finite, non-singular, and maps all `pts` with consistent projective depth sign. */
+export function hasConsistentCheirality(H: Mat3, pts: ReadonlyArray<Pt2>): boolean {
+  for (let i = 0; i < 9; i++) {
+    if (!Number.isFinite(H[i])) return false;
+  }
+  if (Math.abs(det3x3(H)) < 1e-12) return false;
+  let pos = 0;
+  let neg = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+    const w = H[6] * p.x + H[7] * p.y + H[8];
+    if (!Number.isFinite(w) || Math.abs(w) <= 1e-7) return false;
+    if (w > 0) pos++;
+    else neg++;
+    if (pos > 0 && neg > 0) return false;
+  }
+  return pos > 0 || neg > 0;
 }
 
 /** Build rectification matrix S mapping normalized sheet (u, v) -> rectified pixel (rx, ry). */
@@ -152,15 +192,20 @@ function solve8x8(M: Float64Array, rhs: Float64Array): Float64Array | null {
   return sol;
 }
 
-/** Compute Hartley isotropic normalization matrix T and normalized points (mean=0, rms dist=sqrt(2)). */
-function normalizePoints(pts: ReadonlyArray<Pt2>): { T: Mat3; norm: Pt2[] } | null {
+/** Compute Hartley isotropic normalization matrix T and normalized points (mean=0, mean dist=sqrt(2)). */
+function normalizePoints(
+  pts: ReadonlyArray<Pt2>,
+): { T: Mat3; norm: Pt2[]; meanDist: number } | null {
   const n = pts.length;
   if (n < 4) return null;
   let mx = 0;
   let my = 0;
   for (let i = 0; i < n; i++) {
-    mx += pts[i].x;
-    my += pts[i].y;
+    const px = pts[i].x;
+    const py = pts[i].y;
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+    mx += px;
+    my += py;
   }
   mx /= n;
   my /= n;
@@ -189,7 +234,37 @@ function normalizePoints(pts: ReadonlyArray<Pt2>): { T: Mat3; norm: Pt2[] } | nu
       y: (pts[i].y - my) * scale,
     };
   }
-  return { T, norm };
+  return { T, norm, meanDist };
+}
+
+/** Finalize denormalized homography H, guarding finiteness, scale, invertibility, and cheirality. */
+function finalizeHomography(
+  Hnorm: Mat3,
+  Tsrc: Mat3,
+  TdstInv: Mat3,
+  srcPts: ReadonlyArray<Pt2>,
+): Mat3 | null {
+  const H = mul3x3(mul3x3(TdstInv, Hnorm), Tsrc);
+  for (let i = 0; i < 9; i++) {
+    if (!Number.isFinite(H[i])) return null;
+  }
+  const s = H[8];
+  if (Math.abs(s) > 1e-12) {
+    const invS = 1.0 / s;
+    for (let i = 0; i < 9; i++) H[i] *= invS;
+  } else {
+    let maxAbs = 0;
+    for (let i = 0; i < 9; i++) {
+      const a = Math.abs(H[i]);
+      if (a > maxAbs) maxAbs = a;
+    }
+    if (maxAbs < 1e-12) return null;
+    const invM = 1.0 / maxAbs;
+    for (let i = 0; i < 9; i++) H[i] *= invM;
+  }
+  if (!invert3x3(H)) return null;
+  if (!hasConsistentCheirality(H, srcPts)) return null;
+  return H;
 }
 
 /**
@@ -242,11 +317,16 @@ export function computeHomography(
   ]);
   const TdstInv = invert3x3(nd.T);
   if (!TdstInv) return null;
-  const H = mul3x3(mul3x3(TdstInv, Hnorm), ns.T);
-  const s = H[8];
-  if (Math.abs(s) > 1e-12) {
-    const invS = 1.0 / s;
-    for (let i = 0; i < 9; i++) H[i] *= invS;
+  const H = finalizeHomography(Hnorm, ns.T, TdstInv, src4);
+  if (!H) return null;
+
+  // Reject ill-conditioned / collinear 4-point solutions with excessive reprojection error
+  const maxErr = 0.05 * Math.max(1.0, nd.meanDist);
+  for (let i = 0; i < 4; i++) {
+    const p = applyHomography(H, src4[i].x, src4[i].y);
+    if (Math.hypot(p.x - dst4[i].x, p.y - dst4[i].y) > maxErr) {
+      return null;
+    }
   }
   return H;
 }
@@ -309,9 +389,8 @@ export function computeHomographyFromPoints(
     }
   }
 
-  // Mirror upper triangle to lower triangle + tiny Tikhonov diagonal stabilization
+  // Mirror upper triangle to lower triangle (no 1e-10 floor so rank-deficient collinear inputs fail cleanly)
   for (let r = 0; r < 8; r++) {
-    AtA[r * 8 + r] += 1e-10;
     for (let c = 0; c < r; c++) {
       AtA[r * 8 + c] = AtA[c * 8 + r];
     }
@@ -327,13 +406,129 @@ export function computeHomographyFromPoints(
   ]);
   const TdstInv = invert3x3(nd.T);
   if (!TdstInv) return null;
-  const H = mul3x3(mul3x3(TdstInv, Hnorm), ns.T);
-  const s = H[8];
-  if (Math.abs(s) > 1e-12) {
-    const invS = 1.0 / s;
-    for (let i = 0; i < 9; i++) H[i] *= invS;
+  return finalizeHomography(Hnorm, ns.T, TdstInv, sSlice);
+}
+
+/**
+ * Deterministic RANSAC 3x3 homography estimator for N >= 4 correspondences.
+ * Rejects outlier endpoints (e.g. finger-occluded black keys) before LSQ refit.
+ */
+export function computeHomographyRansac(
+  srcPts: ReadonlyArray<Pt2>,
+  dstPts: ReadonlyArray<Pt2>,
+  reprojThresh = 5.5,
+  maxIters = 72,
+): { H: Mat3; inliers: number } | null {
+  const n = Math.min(srcPts.length, dstPts.length);
+  if (n < 4) return null;
+  if (n === 4) {
+    const H4 = computeHomography(srcPts.slice(0, 4), dstPts.slice(0, 4));
+    return H4 ? { H: H4, inliers: 4 } : null;
   }
-  return H;
+
+  const thresh2 = reprojThresh * reprojThresh;
+  let bestCount = -1;
+  let bestErrSum = Infinity;
+  let bestMask: Uint8Array | null = null;
+  let bestH: Mat3 | null = null;
+
+  // Deterministic LCG PRNG for repeatable RANSAC draws
+  let seed = 0x51a7b3d9 ^ (n * 2654435761);
+  const nextInt = (bound: number): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
+    return (seed >>> 0) % bound;
+  };
+
+  const s4: Pt2[] = new Array(4);
+  const d4: Pt2[] = new Array(4);
+  const idx = new Int32Array(4);
+  const mask = new Uint8Array(n);
+
+  for (let it = 0; it < maxIters; it++) {
+    // Pick 4 distinct indices
+    let okPick = true;
+    for (let k = 0; k < 4; k++) {
+      let cand = nextInt(n);
+      let tries = 0;
+      while (tries < 12) {
+        let dup = false;
+        for (let p = 0; p < k; p++) {
+          if (idx[p] === cand) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) break;
+        cand = (cand + 1) % n;
+        tries++;
+      }
+      for (let p = 0; p < k; p++) {
+        if (idx[p] === cand) okPick = false;
+      }
+      idx[k] = cand;
+      s4[k] = srcPts[cand];
+      d4[k] = dstPts[cand];
+    }
+    if (!okPick) continue;
+
+    const Hcand = computeHomography(s4, d4);
+    if (!Hcand) continue;
+
+    const wRef = Hcand[6] * s4[0].x + Hcand[7] * s4[0].y + Hcand[8];
+    const sampleSign = wRef >= 0 ? 1 : -1;
+
+    let cnt = 0;
+    let errSum = 0;
+    for (let i = 0; i < n; i++) {
+      const sx = srcPts[i].x;
+      const sy = srcPts[i].y;
+      const w = Hcand[6] * sx + Hcand[7] * sy + Hcand[8];
+      if (!Number.isFinite(w) || Math.abs(w) <= 1e-7 || (w > 0 ? 1 : -1) !== sampleSign) {
+        mask[i] = 0;
+        continue;
+      }
+      const invW = 1.0 / w;
+      const px = (Hcand[0] * sx + Hcand[1] * sy + Hcand[2]) * invW;
+      const py = (Hcand[3] * sx + Hcand[4] * sy + Hcand[5]) * invW;
+      const dx = px - dstPts[i].x;
+      const dy = py - dstPts[i].y;
+      const e2 = dx * dx + dy * dy;
+      if (Number.isFinite(e2) && e2 <= thresh2) {
+        mask[i] = 1;
+        cnt++;
+        errSum += e2;
+      } else {
+        mask[i] = 0;
+      }
+    }
+
+    if (cnt > bestCount || (cnt === bestCount && errSum < bestErrSum)) {
+      bestCount = cnt;
+      bestErrSum = errSum;
+      bestH = Hcand;
+      if (!bestMask) bestMask = new Uint8Array(n);
+      bestMask.set(mask);
+      if (bestCount === n && errSum < 1.0 * n) break;
+    }
+  }
+
+  if (!bestH || !bestMask || bestCount < 4) {
+    return null;
+  }
+
+  const inlSrc: Pt2[] = [];
+  const inlDst: Pt2[] = [];
+  for (let i = 0; i < n; i++) {
+    if (bestMask[i]) {
+      inlSrc.push(srcPts[i]);
+      inlDst.push(dstPts[i]);
+    }
+  }
+  const Hrefit = computeHomographyFromPoints(inlSrc, inlDst);
+  if (!Hrefit) {
+    return { H: bestH, inliers: bestCount };
+  }
+  return { H: Hrefit, inliers: inlSrc.length };
 }
 
 /**
@@ -351,6 +546,10 @@ export function warpPerspectiveRgbFloat01(
 ): Float32Array {
   const needed = outW * outH * 3;
   const out = outRgb && outRgb.length >= needed ? outRgb : new Float32Array(needed);
+  if (srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0 || srcRgba.length < srcW * srcH * 4) {
+    out.fill(0, 0, Math.max(0, needed));
+    return out;
+  }
 
   const h0 = H_dstToSrc[0], h1 = H_dstToSrc[1], h2 = H_dstToSrc[2];
   const h3 = H_dstToSrc[3], h4 = H_dstToSrc[4], h5 = H_dstToSrc[5];
@@ -367,7 +566,7 @@ export function warpPerspectiveRgbFloat01(
     let pw = h7 * y + h8;
 
     for (let x = 0; x < outW; x++) {
-      if (Math.abs(pw) < 1e-9) {
+      if (!Number.isFinite(pw) || Math.abs(pw) < 1e-9) {
         out[oi] = 0;
         out[oi + 1] = 0;
         out[oi + 2] = 0;
@@ -375,7 +574,7 @@ export function warpPerspectiveRgbFloat01(
         const invW = 1.0 / pw;
         const sx = px * invW;
         const sy = py * invW;
-        if (sx < 0 || sy < 0 || sx > maxX || sy > maxY) {
+        if (!(sx >= 0 && sx <= maxX && sy >= 0 && sy <= maxY)) {
           out[oi] = 0;
           out[oi + 1] = 0;
           out[oi + 2] = 0;
@@ -442,6 +641,16 @@ export function warpPerspectiveGray(
   const gray = outGray && outGray.length >= nPix ? outGray : new Uint8Array(nPix);
   const rgba =
     outRgba && outRgba.length >= nPix * 4 ? outRgba : new Uint8ClampedArray(nPix * 4);
+  if (srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0 || srcRgba.length < srcW * srcH * 4) {
+    gray.fill(240, 0, Math.max(0, nPix));
+    for (let i = 0; i < nPix * 4; i += 4) {
+      rgba[i] = 240;
+      rgba[i + 1] = 240;
+      rgba[i + 2] = 240;
+      rgba[i + 3] = 255;
+    }
+    return { gray, rgba };
+  }
 
   const h0 = H_dstToSrc[0], h1 = H_dstToSrc[1], h2 = H_dstToSrc[2];
   const h3 = H_dstToSrc[3], h4 = H_dstToSrc[4], h5 = H_dstToSrc[5];
@@ -458,7 +667,7 @@ export function warpPerspectiveGray(
     let pw = h7 * y + h8;
 
     for (let x = 0; x < outW; x++) {
-      if (Math.abs(pw) < 1e-9) {
+      if (!Number.isFinite(pw) || Math.abs(pw) < 1e-9) {
         gray[gi] = 240;
         rgba[ri] = 240;
         rgba[ri + 1] = 240;
@@ -468,7 +677,7 @@ export function warpPerspectiveGray(
         const invW = 1.0 / pw;
         const sx = px * invW;
         const sy = py * invW;
-        if (sx < 0 || sy < 0 || sx > maxX || sy > maxY) {
+        if (!(sx >= 0 && sx <= maxX && sy >= 0 && sy <= maxY)) {
           gray[gi] = 240;
           rgba[ri] = 240;
           rgba[ri + 1] = 240;

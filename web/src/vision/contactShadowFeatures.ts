@@ -204,10 +204,15 @@ const _fitMaskPaper = new Uint8Array(FIT_PIXELS);
 const _fitInliers = new Uint8Array(FIT_PIXELS);
 const _fitSkin = new Uint8Array(FIT_PIXELS);
 
+const _fitResids = new Float64Array(FIT_PIXELS);
+const _fitAta = new Float64Array(36);
+const _fitAty = new Float64Array(6);
+
 // ---------------------------------------------------------------------------
 // Math & Color Helpers
 // ---------------------------------------------------------------------------
 function clamp(v: number, lo: number, hi: number): number {
+  if (Number.isNaN(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
 }
 
@@ -351,6 +356,14 @@ function resolveBasisAndScale(
     const br = keyQuadPx[2];
     const bl = keyQuadPx[3];
     if (
+      tl &&
+      tr &&
+      br &&
+      bl &&
+      tl.length >= 2 &&
+      tr.length >= 2 &&
+      br.length >= 2 &&
+      bl.length >= 2 &&
       Number.isFinite(tl[0]) &&
       Number.isFinite(tl[1]) &&
       Number.isFinite(tr[0]) &&
@@ -468,8 +481,8 @@ function warpAffineBgr(
     let sy = origY + row * m11;
     const rowOff = row * CROP_SIZE;
     for (let col = 0; col < CROP_SIZE; col++) {
-      const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
-      const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+      const cx = !(sx >= 0) ? 0 : sx > maxX ? maxX : sx;
+      const cy = !(sy >= 0) ? 0 : sy > maxY ? maxY : sy;
       const x0 = cx | 0;
       const y0 = cy | 0;
       const x1 = x0 < maxX ? x0 + 1 : maxX;
@@ -724,33 +737,32 @@ function fitCurvedPaperSurface(
   }
 
   const solveForMask = (mask: Uint8Array): Float64Array | null => {
-    const ata = new Float64Array(36);
-    const aty = new Float64Array(6);
-    for (let d = 0; d < 6; d++) ata[d * 6 + d] = RIDGE_DIAG[d];
+    _fitAta.fill(0);
+    _fitAty.fill(0);
+    for (let d = 0; d < 6; d++) _fitAta[d * 6 + d] = RIDGE_DIAG[d];
     for (let i = 0; i < FIT_PIXELS; i++) {
       if (!mask[i]) continue;
       const base = i * 6;
       const yv = _smallY[i];
       for (let r = 0; r < 6; r++) {
         const ar = _BASIS_16_F64[base + r];
-        aty[r] += ar * yv;
+        _fitAty[r] += ar * yv;
         for (let c = r; c < 6; c++) {
-          ata[r * 6 + c] += ar * _BASIS_16_F64[base + c];
+          _fitAta[r * 6 + c] += ar * _BASIS_16_F64[base + c];
         }
       }
     }
     for (let r = 0; r < 6; r++) {
       for (let c = 0; c < r; c++) {
-        ata[r * 6 + c] = ata[c * 6 + r];
+        _fitAta[r * 6 + c] = _fitAta[c * 6 + r];
       }
     }
-    return solve6x6(ata, aty);
+    return solve6x6(_fitAta, _fitAty);
   };
 
   let coef = solveForMask(_fitMaskPaper);
   if (coef) {
     // Pass 2: Asymmetric MAD-trimmed robust refit
-    const resids = new Float64Array(FIT_PIXELS);
     let nRes = 0;
     for (let i = 0; i < FIT_PIXELS; i++) {
       if (!_fitMaskPaper[i]) continue;
@@ -763,7 +775,7 @@ function fitCurvedPaperSurface(
         coef[4] * _BASIS_16_F64[base + 4] +
         coef[5] * _BASIS_16_F64[base + 5];
       const r = _smallY[i] - pred;
-      resids[i] = r;
+      _fitResids[i] = r;
       _fitValsScratch[nRes++] = Math.abs(r);
     }
     const mad = 1.4826 * quantileFloat64(_fitValsScratch, nRes, 0.5) + 1.5;
@@ -771,7 +783,7 @@ function fitCurvedPaperSurface(
     const posBound = Math.max(8.0, 2.6 * mad);
     let nIn = 0;
     for (let i = 0; i < FIT_PIXELS; i++) {
-      if (_fitMaskPaper[i] && resids[i] >= negBound && resids[i] <= posBound) {
+      if (_fitMaskPaper[i] && _fitResids[i] >= negBound && _fitResids[i] <= posBound) {
         _fitInliers[i] = 1;
         nIn++;
       } else {
@@ -815,30 +827,30 @@ function gaussianBlurSeparable64(
   const klen = kernel.length;
   const half = (klen - 1) >> 1;
 
-  // Horizontal pass -> _blurTmp
+  // Horizontal pass -> _blurTmp (BORDER_REFLECT_101 matching cv2.GaussianBlur)
   for (let r = 0; r < CROP_SIZE; r++) {
     const rowOff = r * CROP_SIZE;
     for (let c = 0; c < CROP_SIZE; c++) {
       let sum = 0;
       for (let k = 0; k < klen; k++) {
         let cc = c + k - half;
-        if (cc < 0) cc = 0;
-        else if (cc >= CROP_SIZE) cc = CROP_SIZE - 1;
+        if (cc < 0) cc = -cc;
+        else if (cc >= CROP_SIZE) cc = 2 * CROP_SIZE - 2 - cc;
         sum += src[rowOff + cc] * kernel[k];
       }
       _blurTmp[rowOff + c] = sum;
     }
   }
 
-  // Vertical pass -> dst
+  // Vertical pass -> dst (BORDER_REFLECT_101 matching cv2.GaussianBlur)
   for (let r = 0; r < CROP_SIZE; r++) {
     const rowOff = r * CROP_SIZE;
     for (let c = 0; c < CROP_SIZE; c++) {
       let sum = 0;
       for (let k = 0; k < klen; k++) {
         let rr = r + k - half;
-        if (rr < 0) rr = 0;
-        else if (rr >= CROP_SIZE) rr = CROP_SIZE - 1;
+        if (rr < 0) rr = -rr;
+        else if (rr >= CROP_SIZE) rr = 2 * CROP_SIZE - 2 - rr;
         sum += _blurTmp[rr * CROP_SIZE + c] * kernel[k];
       }
       dst[rowOff + c] = sum;
@@ -898,6 +910,14 @@ function estimateDarkKeyContext(
   const br = keyQuadPx[2];
   const bl = keyQuadPx[3];
   if (
+    !tl ||
+    !tr ||
+    !br ||
+    !bl ||
+    tl.length < 2 ||
+    tr.length < 2 ||
+    br.length < 2 ||
+    bl.length < 2 ||
     !Number.isFinite(tl[0]) ||
     !Number.isFinite(tl[1]) ||
     !Number.isFinite(tr[0]) ||
@@ -957,7 +977,31 @@ export function extractBentContactShadowCrop(
   dipPx?: { x: number; y: number } | null,
   keyQuadPx?: ReadonlyArray<[number, number]> | null,
   fingerScalePx?: number | null,
+  outCrop?: Float32Array,
+  outPhys?: Float32Array,
 ): CropResult {
+  const crop =
+    outCrop && outCrop.length >= CROP_PIXELS * CROP_CHANNELS
+      ? outCrop
+      : new Float32Array(CROP_PIXELS * CROP_CHANNELS);
+  const phys =
+    outPhys && outPhys.length >= PHYS_DIM ? outPhys : new Float32Array(PHYS_DIM);
+
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    rgba.length < width * height * 4 ||
+    !Number.isFinite(tipPx.x) ||
+    !Number.isFinite(tipPx.y)
+  ) {
+    crop.fill(0);
+    for (let i = 0; i < CROP_PIXELS; i++) {
+      crop[(i << 3) + 7] = _FINGER_GEOM_PRIOR_64[i];
+    }
+    phys.fill(0);
+    return { crop, phys };
+  }
+
   const basis = resolveBasisAndScale(tipPx, dipPx, keyQuadPx, fingerScalePx);
 
   // 1. Sample 64x64 canonical and 2.2x zoomed BGR patches from RGBA buffer
@@ -1028,7 +1072,6 @@ export function extractBentContactShadowCrop(
   computePenumbraSharpness(_coreZoom, _seamGrad);
 
   // 4. Pack 64x64x8 NHWC float32 tensor in [0, 1]
-  const crop = new Float32Array(CROP_PIXELS * CROP_CHANNELS);
   for (let i = 0; i < CROP_PIXELS; i++) {
     const invC = 1.0 / Math.max(_iQuadC[i], MIN_I_QUAD);
     const base = i << 3;
@@ -1062,7 +1105,6 @@ export function extractBentContactShadowCrop(
   const seamGradient = clamp(0.55 * perimP85 + 0.45 * Math.max(0, nearOp - farOp), 0, 1);
   const isDarkKey = estimateDarkKeyContext(rgba, width, height, keyQuadPx, darkInkFrac, paperP85);
 
-  const phys = new Float32Array(PHYS_DIM);
   phys[0] = coreOpacity;
   phys[1] = penumbraSharpMean;
   phys[2] = gapLuminance;
