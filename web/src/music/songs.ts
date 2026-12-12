@@ -112,274 +112,84 @@ function finalizeSong(
 
 // ============================================================================
 // 1. HACKA_2 Guided Song — "O să strig în gura mare" (Alex Stamate)
-// Faithfully adapted from HACKA_2/piano_demo.py (`GUIDED_SONG_PHRASES` L591-620)
-// Progression: C -> D -> Em -> Bm -> C -> D -> Em -> B5
+// Strictly single-note (monophonic, 1 key at a time) matching HACKA_2/piano_demo.py
+// `GUIDED_SONG_PHRASES` (L591-620): C4 -> D4 -> E4 -> B3 -> C4 -> D4 -> E4 -> B3
 // ============================================================================
 function buildHacka2GuidedSong(): Song {
-  const notes: RawNoteInput[] = [];
-  const leadIn = 1.0;
-
-  // Exact HACKA_2 guided steps: (rootMidi, chordMidis, segStart, segEnd, lyric, lhBass, rhVoicing, rhFinger)
-  interface Hacka2Step {
-    root: number;
-    chordName: string;
-    start: number;
-    end: number;
-    lyric?: string;
-    lhBass: number;
-    rhTop: number[];
-    rhFingers: number[];
-  }
-
-  const steps: Hacka2Step[] = [
+  const notes: RawNoteInput[] = [
     {
-      root: C4,
-      chordName: 'C',
-      start: 0.0,
-      end: 1.1,
+      midi: C4,
+      time: 1.2,
+      duration: 0.98,
+      velocity: 0.86,
+      hand: 'right',
+      finger: 2,
       lyric: 'O să strig în gura mare,',
-      lhBass: G3,
-      rhTop: [E4, G4],
-      rhFingers: [2, 4],
     },
     {
-      root: D4,
-      chordName: 'D',
-      start: 1.1,
-      end: 2.14,
-      lhBass: A3,
-      rhTop: [Fs4, A4],
-      rhFingers: [2, 4],
+      midi: D4,
+      time: 2.3,
+      duration: 0.92,
+      velocity: 0.86,
+      hand: 'right',
+      finger: 3,
+      lyric: 'O să strig în gura mare,',
     },
     {
-      root: E4,
-      chordName: 'Em',
-      start: 2.14,
-      end: 3.12,
-      lyric: 'ești un nesimțit!',
-      lhBass: B3,
-      rhTop: [G4, B4],
-      rhFingers: [2, 4],
-    },
-    {
-      root: B3,
-      chordName: 'Bm',
-      start: 3.12,
-      end: 4.04,
-      lhBass: Fs3,
-      rhTop: [D4, Fs4],
-      rhFingers: [2, 4],
-    },
-    {
-      root: C4,
-      chordName: 'C',
-      start: 4.04,
-      end: 5.1,
-      lyric: 'Alex Stamate',
-      lhBass: G3,
-      rhTop: [E4, G4],
-      rhFingers: [2, 4],
-    },
-    {
-      root: D4,
-      chordName: 'D',
-      start: 5.1,
-      end: 6.07,
-      lhBass: A3,
-      rhTop: [Fs4, A4],
-      rhFingers: [2, 4],
-    },
-    {
-      root: E4,
-      chordName: 'Em',
-      start: 6.07,
-      end: 7.28,
-      lyric: 'e tipul care m-a rănit!',
-      lhBass: B3,
-      rhTop: [G4, B4],
-      rhFingers: [2, 4],
-    },
-    {
-      root: B3,
-      chordName: 'B5',
-      start: 7.28,
-      end: 9.8,
-      lhBass: Fs3,
-      rhTop: [Fs4, B4],
-      rhFingers: [2, 5],
-    },
-  ];
-
-  // Chorus 1: Clean, faithful HACKA_2 Follow-the-Glow chord voicing & timings
-  for (const st of steps) {
-    const t0 = leadIn + st.start;
-    const span = st.end - st.start;
-    const holdDur = Math.max(0.55, span - 0.1);
-
-    // Exact HACKA_2 guided root key in Left Hand + gentle lower 5th pulse
-    notes.push({
-      midi: st.root,
-      time: t0,
-      duration: holdDur * 0.55,
-      velocity: 0.84,
-      hand: 'left',
-      finger: 1,
-    });
-    notes.push({
-      midi: st.lhBass,
-      time: t0 + span * 0.5,
-      duration: Math.max(0.32, span * 0.44),
-      velocity: 0.66,
-      hand: 'left',
+      midi: E4,
+      time: 3.34,
+      duration: 0.88,
+      velocity: 0.88,
+      hand: 'right',
       finger: 4,
-    });
-
-    // Right Hand chord dyad + lyric marker on the first beat of each phrase
-    st.rhTop.forEach((pitch, i) => {
-      notes.push({
-        midi: pitch,
-        time: t0,
-        duration: holdDur * 0.88,
-        velocity: i === st.rhTop.length - 1 ? 0.88 : 0.76,
-        hand: 'right',
-        finger: st.rhFingers[i],
-        lyric: i === st.rhTop.length - 1 ? st.lyric : undefined,
-      });
-    });
-
-    // Gentle melodic echo pickup near end of bar
-    const topNote = st.rhTop[st.rhTop.length - 1];
-    if (span >= 0.92 && st.chordName !== 'B5') {
-      notes.push({
-        midi: topNote + (st.chordName === 'Em' ? 2 : 0),
-        time: t0 + span * 0.74,
-        duration: Math.max(0.18, span * 0.22),
-        velocity: 0.7,
-        hand: 'right',
-        finger: 5,
-      });
-    }
-  }
-
-  // Chorus 2: Expressive Synthesia climax (flowing broken chords + singing upper melody)
-  const c2Base = leadIn + 10.2;
-  const beat = 60 / 112; // ~0.5357s per quarter beat
-
-  const chorus2Bars: Array<{
-    lhArp: [number, number, number, number];
-    rhMel: Array<{ offsetBeats: number; midi: number; durBeats: number; finger: number; lyric?: string }>;
-  }> = [
-    {
-      // C major
-      lhArp: [G3, C4, E4, C4],
-      rhMel: [
-        { offsetBeats: 0, midi: G4, durBeats: 1, finger: 2, lyric: 'O să strig în gura mare,' },
-        { offsetBeats: 1, midi: C5, durBeats: 1.5, finger: 4 },
-        { offsetBeats: 2.5, midi: B4, durBeats: 0.5, finger: 3 },
-        { offsetBeats: 3, midi: G4, durBeats: 1, finger: 2 },
-      ],
+      lyric: 'ești un nesimțit!',
     },
     {
-      // D major
-      lhArp: [A3, D4, Fs4, D4],
-      rhMel: [
-        { offsetBeats: 0, midi: A4, durBeats: 1, finger: 2 },
-        { offsetBeats: 1, midi: D5, durBeats: 1.5, finger: 5 },
-        { offsetBeats: 2.5, midi: Cs5, durBeats: 0.5, finger: 4 },
-        { offsetBeats: 3, midi: A4, durBeats: 1, finger: 2 },
-      ],
+      midi: B3,
+      time: 4.32,
+      duration: 0.82,
+      velocity: 0.84,
+      hand: 'right',
+      finger: 1,
+      lyric: 'ești un nesimțit!',
     },
     {
-      // Em
-      lhArp: [B3, E4, G4, E4],
-      rhMel: [
-        { offsetBeats: 0, midi: B4, durBeats: 1, finger: 2, lyric: 'ești un nesimțit!' },
-        { offsetBeats: 1, midi: E5, durBeats: 1.5, finger: 5 },
-        { offsetBeats: 2.5, midi: D5, durBeats: 0.5, finger: 4 },
-        { offsetBeats: 3, midi: B4, durBeats: 1, finger: 2 },
-      ],
+      midi: C4,
+      time: 5.24,
+      duration: 0.94,
+      velocity: 0.86,
+      hand: 'right',
+      finger: 2,
+      lyric: 'Alex Stamate',
     },
     {
-      // Bm
-      lhArp: [Fs3, B3, D4, B3],
-      rhMel: [
-        { offsetBeats: 0, midi: Fs4, durBeats: 1, finger: 1 },
-        { offsetBeats: 1, midi: B4, durBeats: 1.5, finger: 4 },
-        { offsetBeats: 2.5, midi: A4, durBeats: 0.5, finger: 3 },
-        { offsetBeats: 3, midi: Fs4, durBeats: 1, finger: 1 },
-      ],
+      midi: D4,
+      time: 6.3,
+      duration: 0.86,
+      velocity: 0.86,
+      hand: 'right',
+      finger: 3,
+      lyric: 'Alex Stamate',
     },
     {
-      // C major
-      lhArp: [G3, C4, E4, C4],
-      rhMel: [
-        { offsetBeats: 0, midi: G4, durBeats: 1.5, finger: 2, lyric: 'Alex Stamate' },
-        { offsetBeats: 1.5, midi: C5, durBeats: 1, finger: 4 },
-        { offsetBeats: 2.5, midi: B4, durBeats: 0.5, finger: 3 },
-        { offsetBeats: 3, midi: C5, durBeats: 1, finger: 4 },
-      ],
+      midi: E4,
+      time: 7.27,
+      duration: 1.08,
+      velocity: 0.88,
+      hand: 'right',
+      finger: 4,
+      lyric: 'e tipul care m-a rănit!',
     },
     {
-      // D major
-      lhArp: [A3, D4, Fs4, D4],
-      rhMel: [
-        { offsetBeats: 0, midi: A4, durBeats: 1.5, finger: 2 },
-        { offsetBeats: 1.5, midi: D5, durBeats: 1, finger: 5 },
-        { offsetBeats: 2.5, midi: Cs5, durBeats: 0.5, finger: 4 },
-        { offsetBeats: 3, midi: D5, durBeats: 1, finger: 5 },
-      ],
-    },
-    {
-      // Em
-      lhArp: [B3, E4, G4, E4],
-      rhMel: [
-        { offsetBeats: 0, midi: E5, durBeats: 1.5, finger: 5, lyric: 'e tipul care m-a rănit!' },
-        { offsetBeats: 1.5, midi: D5, durBeats: 1, finger: 4 },
-        { offsetBeats: 2.5, midi: B4, durBeats: 0.5, finger: 2 },
-        { offsetBeats: 3, midi: G4, durBeats: 1, finger: 1 },
-      ],
-    },
-    {
-      // B5 Finale
-      lhArp: [Fs3, B3, Fs4, B3],
-      rhMel: [
-        { offsetBeats: 0, midi: B4, durBeats: 3.6, finger: 4 },
-        { offsetBeats: 0, midi: Fs4, durBeats: 3.6, finger: 2 },
-      ],
+      midi: B3,
+      time: 8.48,
+      duration: 2.6,
+      velocity: 0.86,
+      hand: 'right',
+      finger: 1,
+      lyric: 'e tipul care m-a rănit!',
     },
   ];
-
-  chorus2Bars.forEach((bar, barIdx) => {
-    const barStart = c2Base + barIdx * 4 * beat;
-    if (barIdx < chorus2Bars.length - 1) {
-      bar.lhArp.forEach((p, idx) => {
-        notes.push({
-          midi: p,
-          time: barStart + idx * beat,
-          duration: beat * 0.88,
-          velocity: idx === 0 ? 0.78 : 0.64,
-          hand: 'left',
-          finger: idx === 0 ? 5 : idx === 1 ? 3 : idx === 2 ? 1 : 3,
-        });
-      });
-    } else {
-      // Sustained final B5 chord in LH
-      notes.push({ midi: Fs3, time: barStart, duration: beat * 3.6, velocity: 0.78, hand: 'left', finger: 5 });
-      notes.push({ midi: B3, time: barStart, duration: beat * 3.6, velocity: 0.8, hand: 'left', finger: 1 });
-    }
-
-    for (const m of bar.rhMel) {
-      notes.push({
-        midi: m.midi,
-        time: barStart + m.offsetBeats * beat,
-        duration: m.durBeats * beat * 0.92,
-        velocity: 0.88,
-        hand: 'right',
-        finger: m.finger,
-        lyric: m.lyric,
-      });
-    }
-  });
 
   return finalizeSong(
     {
@@ -390,7 +200,7 @@ function buildHacka2GuidedSong(): Song {
       bpm: 112,
       timeSignature: [4, 4],
       description:
-        'Faithful adaptation of HACKA_2 Follow-the-Glow guided progression (C → D → Em → Bm → C → D → Em → B5) with all 4 Romanian lyric phrases and a two-hand Synthesia arrangement for the compact A4 F3–F5 piano.',
+        'Single-note guided demo from HACKA_2 (8 steps: C4 → D4 → E4 → B3, one key at a time).',
       source: 'hacka2',
     },
     notes

@@ -305,6 +305,15 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 font-mono text-[10px] text-slate-300">
+          {status.shadowModelLoaded && (
+            <span
+              className="inline-flex items-center gap-1 rounded-md bg-violet-500/20 px-1.5 py-0.5 font-semibold text-violet-200 ring-1 ring-violet-400/45 shadow-[0_0_10px_rgba(167,139,250,0.22)]"
+              title={`${status.shadowModel || 'BentContactShadowNet'} · ${(status.shadowLatencyMs ?? 0).toFixed(2)} ms/finger`}
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
+              ShadowNet
+            </span>
+          )}
           <span className="rounded-md bg-white/[0.05] px-1.5 py-0.5 ring-1 ring-white/10">
             {status.fps} FPS
           </span>
@@ -535,7 +544,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               );
             })}
 
-            {/* Live / Simulated Fingertip Contact Dots */}
+            {/* Live / Simulated Fingertip Contact Dots + Contact-Shadow Ring/Intensity Meter */}
             {status.activeFingers.map((finger) => {
               const fx =
                 typeof finger.xNorm === 'number'
@@ -546,10 +555,78 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                   ? finger.yNorm * 1000
                   : ((16 + finger.v * A4_CANVAS_H_MM) / 210) * 1000;
 
-              const outerRy = finger.pressed ? 24 : 16;
+              const shadowProb =
+                typeof finger.shadowProb === 'number'
+                  ? Math.max(0, Math.min(1, finger.shadowProb))
+                  : null;
+              const shadowIntensity =
+                typeof finger.shadowIntensity === 'number'
+                  ? Math.max(0, Math.min(1, finger.shadowIntensity))
+                  : shadowProb;
+
+              const outerRy = finger.pressed ? 24 : 17;
               const innerRy = 8.5;
+              const shadowRy = outerRy + 10 + (shadowIntensity ?? 0) * 10;
+              const meterRy = outerRy + 6;
+              // Approximate circumference of aspect-corrected ellipse via Ramanujan formula
+              const meterRx = meterRy / currentAspect;
+              const hApprox = Math.pow(meterRx - meterRy, 2) / Math.pow(meterRx + meterRy, 2);
+              const meterCirc =
+                Math.PI *
+                (meterRx + meterRy) *
+                (1 + (3 * hApprox) / (10 + Math.sqrt(4 - 3 * hApprox)));
+              const meterFill = shadowProb !== null ? Math.max(0.06, shadowProb) * meterCirc : 0;
+              const ringColor =
+                shadowProb !== null && shadowProb >= 0.5
+                  ? '#34d399'
+                  : shadowProb !== null && shadowProb >= 0.25
+                    ? '#c084fc'
+                    : '#38bdf8';
+
               return (
                 <g key={finger.id}>
+                  {/* Contact-shadow intensity umbra halo */}
+                  {shadowIntensity !== null && shadowIntensity > 0.05 && (
+                    <ellipse
+                      cx={fx}
+                      cy={fy}
+                      rx={shadowRy / currentAspect}
+                      ry={shadowRy}
+                      fill={
+                        finger.pressed
+                          ? `rgba(16, 185, 129, ${(0.12 + shadowIntensity * 0.22).toFixed(2)})`
+                          : `rgba(167, 139, 250, ${(0.1 + shadowIntensity * 0.2).toFixed(2)})`
+                      }
+                    />
+                  )}
+
+                  {/* ShadowNet contact probability arc meter */}
+                  {shadowProb !== null && (
+                    <>
+                      <ellipse
+                        cx={fx}
+                        cy={fy}
+                        rx={meterRx}
+                        ry={meterRy}
+                        fill="none"
+                        stroke="rgba(148, 163, 184, 0.28)"
+                        strokeWidth={2.4}
+                      />
+                      <ellipse
+                        cx={fx}
+                        cy={fy}
+                        rx={meterRx}
+                        ry={meterRy}
+                        fill="none"
+                        stroke={ringColor}
+                        strokeWidth={3.2}
+                        strokeLinecap="round"
+                        strokeDasharray={`${meterFill.toFixed(1)} ${meterCirc.toFixed(1)}`}
+                      />
+                    </>
+                  )}
+
+                  {/* Core fingertip contact ring & dot */}
                   <ellipse
                     cx={fx}
                     cy={fy}
@@ -566,6 +643,21 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                     ry={innerRy}
                     fill={finger.pressed ? '#34d399' : '#38bdf8'}
                   />
+
+                  {/* Optional probability readout in expanded inspector */}
+                  {expanded && shadowProb !== null && (
+                    <text
+                      x={fx}
+                      y={fy - shadowRy - 8}
+                      textAnchor="middle"
+                      fill={ringColor}
+                      fontSize={18}
+                      fontWeight={700}
+                      fontFamily="ui-monospace, SFMono-Regular, monospace"
+                    >
+                      {Math.round(shadowProb * 100)}%
+                    </text>
+                  )}
                 </g>
               );
             })}

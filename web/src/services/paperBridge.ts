@@ -209,6 +209,9 @@ export function createInitialSimulatedStatus(wsUrl = DEFAULT_PAPER_WS_URL): Pape
     sourceMode: 'sim',
     bendSim: 'none',
     trackedKeys: sim.trackedKeys,
+    shadowModel: 'BentContactShadowNet (sim)',
+    shadowModelLoaded: true,
+    shadowLatencyMs: 0.18,
   };
 }
 
@@ -236,6 +239,10 @@ interface RawFinger {
   y_norm?: number;
   pressed?: boolean;
   midi?: number;
+  shadowProb?: number;
+  shadow_prob?: number;
+  shadowIntensity?: number;
+  shadow_intensity?: number;
 }
 
 interface RawPaperMessage {
@@ -266,6 +273,12 @@ interface RawPaperMessage {
   source_mode?: string;
   bendSim?: string;
   bend_sim?: string;
+  shadowModel?: string | null;
+  shadow_model?: string | null;
+  shadowModelLoaded?: boolean;
+  shadow_model_loaded?: boolean;
+  shadowLatencyMs?: number;
+  shadow_latency_ms?: number;
   activeFingers?: RawFinger[];
   active_fingers?: RawFinger[];
   keys?: RawTrackedKey[];
@@ -318,6 +331,9 @@ export class PaperPianoBridge {
       sourceMode: 'camera',
       bendSim: 'none',
       trackedKeys: [],
+      shadowModel: null,
+      shadowModelLoaded: false,
+      shadowLatencyMs: 0,
     };
   }
 
@@ -363,6 +379,9 @@ export class PaperPianoBridge {
       sourceMode: 'camera',
       activeFingers: [],
       trackedKeys: [],
+      shadowModel: null,
+      shadowModelLoaded: false,
+      shadowLatencyMs: 0,
     };
     this.emitStatus();
 
@@ -441,6 +460,9 @@ export class PaperPianoBridge {
         videoUrl: null,
         activeFingers: [],
         trackedKeys: [],
+        shadowModel: null,
+        shadowModelLoaded: false,
+        shadowLatencyMs: 0,
       };
       this.emitStatus();
     }
@@ -462,6 +484,9 @@ export class PaperPianoBridge {
       videoUrl: null,
       activeFingers: [],
       trackedKeys: [],
+      shadowModel: null,
+      shadowModelLoaded: false,
+      shadowLatencyMs: 0,
     };
     this.emitStatus();
   }
@@ -496,6 +521,9 @@ export class PaperPianoBridge {
         bendSim,
         activeFingers: [],
         trackedKeys: sim.trackedKeys,
+        shadowModel: 'BentContactShadowNet (sim)',
+        shadowModelLoaded: true,
+        shadowLatencyMs: 0.18,
       };
       this.emitStatus();
 
@@ -524,6 +552,9 @@ export class PaperPianoBridge {
         videoUrl: null,
         activeFingers: [],
         trackedKeys: [],
+        shadowModel: null,
+        shadowModelLoaded: false,
+        shadowLatencyMs: 0,
       };
       this.emitStatus();
     }
@@ -634,6 +665,9 @@ export class PaperPianoBridge {
     const [fx, fy] = a4UVToSimFrameNorm(u, v);
     const [xNorm, yNorm] = deformSimFramePoint(fx, fy, this.status.bendSim ?? 'none');
     const existing = this.simFingers.get(midi);
+    const seed = ((midi * 37) % 100) / 100;
+    const shadowProb = Number((0.89 + seed * 0.08).toFixed(2));
+    const shadowIntensity = Number((0.72 + seed * 0.18).toFixed(2));
     this.simFingers.set(midi, {
       id: existing?.id ?? this.simFingerId++,
       u,
@@ -642,6 +676,8 @@ export class PaperPianoBridge {
       yNorm,
       pressed: true,
       midi,
+      shadowProb,
+      shadowIntensity,
     });
     this.status = {
       ...this.status,
@@ -690,6 +726,8 @@ export class PaperPianoBridge {
         ? rawFingers.map((f, idx) => {
             const xVal = f.xNorm ?? f.x_norm;
             const yVal = f.yNorm ?? f.y_norm;
+            const probVal = f.shadowProb ?? f.shadow_prob;
+            const intensityVal = f.shadowIntensity ?? f.shadow_intensity;
             return {
               id: typeof f.id === 'number' ? f.id : idx + 1,
               u: typeof f.u === 'number' ? clamp01(f.u) : 0.5,
@@ -698,6 +736,14 @@ export class PaperPianoBridge {
               yNorm: typeof yVal === 'number' && Number.isFinite(yVal) ? clamp01(yVal) : undefined,
               pressed: Boolean(f.pressed),
               midi: typeof f.midi === 'number' ? f.midi : undefined,
+              shadowProb:
+                typeof probVal === 'number' && Number.isFinite(probVal)
+                  ? clamp01(probVal)
+                  : undefined,
+              shadowIntensity:
+                typeof intensityVal === 'number' && Number.isFinite(intensityVal)
+                  ? clamp01(intensityVal)
+                  : undefined,
             };
           })
         : this.status.activeFingers;
@@ -740,6 +786,11 @@ export class PaperPianoBridge {
       const videoUrlRaw = msg.videoUrl !== undefined ? msg.videoUrl : msg.video_url;
       const sourceModeRaw = normalizeSourceMode(msg.sourceMode ?? msg.source_mode);
       const bendSimRaw = msg.bendSim ?? msg.bend_sim;
+      const shadowModelRaw = msg.shadowModel !== undefined ? msg.shadowModel : msg.shadow_model;
+      const shadowLoadedRaw =
+        msg.shadowModelLoaded !== undefined ? msg.shadowModelLoaded : msg.shadow_model_loaded;
+      const shadowLatencyRaw =
+        msg.shadowLatencyMs !== undefined ? msg.shadowLatencyMs : msg.shadow_latency_ms;
 
       this.status = {
         ...this.status,
@@ -772,6 +823,16 @@ export class PaperPianoBridge {
         videoUrl: videoUrlRaw !== undefined ? videoUrlRaw : this.status.videoUrl ?? null,
         sourceMode: sourceModeRaw ?? this.status.sourceMode ?? 'camera',
         bendSim: bendSimRaw !== undefined ? normalizeBendSim(bendSimRaw) : this.status.bendSim ?? 'none',
+        shadowModel:
+          shadowModelRaw !== undefined ? shadowModelRaw : this.status.shadowModel ?? null,
+        shadowModelLoaded:
+          typeof shadowLoadedRaw === 'boolean'
+            ? shadowLoadedRaw
+            : this.status.shadowModelLoaded ?? false,
+        shadowLatencyMs:
+          typeof shadowLatencyRaw === 'number' && Number.isFinite(shadowLatencyRaw)
+            ? shadowLatencyRaw
+            : this.status.shadowLatencyMs ?? 0,
         activeFingers: fingers,
         trackedKeys,
       };

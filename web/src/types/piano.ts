@@ -122,6 +122,10 @@ export interface PaperFingerOverlay {
   yNorm?: number;
   pressed: boolean;
   midi?: number;
+  /** Contact-shadow model press probability in [0, 1]. */
+  shadowProb?: number;
+  /** Local contact-shadow core opacity/intensity in [0, 1]. */
+  shadowIntensity?: number;
 }
 
 /** Connection and optical tracking telemetry for the A4 Paper Piano bridge. */
@@ -152,6 +156,12 @@ export interface PaperStatus {
   bendSim?: PaperBendSim;
   /** Individual polygons for each detected key (up to 25). */
   trackedKeys?: TrackedKeyPolygon[];
+  /** Loaded BentContactShadowNet model name/version string (null if unavailable). */
+  shadowModel?: string | null;
+  /** True when BentContactShadowNet TFLite model is active. */
+  shadowModelLoaded?: boolean;
+  /** Average per-finger contact-shadow inference latency in milliseconds. */
+  shadowLatencyMs?: number;
 }
 
 /** Immutable snapshot of PlaybackEngine state synchronized into React UI. */
