@@ -25,11 +25,12 @@ from datetime import datetime
 import json
 from pathlib import Path
 import queue
+import select
 import signal
 import sys
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import cv2
 import numpy as np
@@ -1728,6 +1729,74 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+class _TtyQuitWatcher:
+    """Non-blocking TTY stdin listener: pressing 'q'/'Q' triggers clean shutdown.
+
+    Automatically skips when stdin is not an interactive TTY (e.g. daemon/redirected).
+    """
+
+    def __init__(self, on_quit: Callable[[], None]) -> None:
+        self._on_quit = on_quit
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        try:
+            if sys.stdin is None or not sys.stdin.isatty():
+                return
+            fd = sys.stdin.fileno()
+        except Exception:
+            return
+        self._thread = threading.Thread(
+            target=self._run, args=(fd,), name="tty-quit-watcher", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self, fd: int) -> None:
+        old_attrs = None
+        termios_mod = None
+        try:
+            import termios  # type: ignore
+            import tty  # type: ignore
+
+            termios_mod = termios
+            old_attrs = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except Exception:
+            old_attrs = None
+            termios_mod = None
+
+        try:
+            while not self._stop.is_set():
+                try:
+                    ready, _, _ = select.select([fd], [], [], 0.15)
+                except Exception:
+                    break
+                if not ready:
+                    continue
+                try:
+                    ch = sys.stdin.read(1)
+                except Exception:
+                    break
+                if not ch:
+                    break
+                if ch in ("q", "Q"):
+                    print("\n[piano_ws_server] 'q' pressed in terminal — exiting cleanly...")
+                    self._on_quit()
+                    break
+        finally:
+            if termios_mod is not None and old_attrs is not None:
+                try:
+                    termios_mod.tcsetattr(fd, termios_mod.TCSADRAIN, old_attrs)
+                except Exception:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.4)
+
+
 async def _run_server(args: argparse.Namespace) -> int:
     hacka2_dir = args.hacka2_dir.resolve()
     demo_path = hacka2_dir / DEFAULT_DEMO_REL
@@ -1735,12 +1804,33 @@ async def _run_server(args: argparse.Namespace) -> int:
     if args.demo_recording and video_path is None:
         video_path = demo_path
 
+    loop = asyncio.get_running_loop()
+    stop_future: asyncio.Future[None] = loop.create_future()
+
+    def _set_stop() -> None:
+        if not stop_future.done():
+            stop_future.set_result(None)
+
+    def _request_stop() -> None:
+        if loop.is_closed():
+            return
+        loop.call_soon_threadsafe(_set_stop)
+
     pipeline_ref: Dict[str, PianoVisionPipeline] = {}
 
     def on_command(cmd: Dict[str, Any]) -> None:
+        action = str(cmd.get("action") or "").strip().lower()
+        if action == "shutdown":
+            print("[piano_ws_server] Shutdown requested via WebSocket command")
+            _request_stop()
+            return
         pipe = pipeline_ref.get("pipeline")
         if pipe is not None:
             pipe.enqueue_command(cmd)
+
+    def on_http_shutdown() -> None:
+        print("[piano_ws_server] Shutdown requested via HTTP POST /shutdown")
+        _request_stop()
 
     def health_provider() -> Dict[str, Any]:
         pipe = pipeline_ref.get("pipeline")
@@ -1754,6 +1844,7 @@ async def _run_server(args: argparse.Namespace) -> int:
         http_port=args.http_port,
         on_command=on_command,
         health_provider=health_provider,
+        on_shutdown=on_http_shutdown,
     )
 
     pipeline = PianoVisionPipeline(
@@ -1783,21 +1874,16 @@ async def _run_server(args: argparse.Namespace) -> int:
     print(f"[piano_ws_server] WebSocket listening on ws://{args.host}:{args.ws_port}")
     print(
         f"[piano_ws_server] HTTP listening on http://{args.host}:{args.http_port} "
-        f"(/video, /frame.jpg, /health)"
+        f"(/video, /frame.jpg, /health, POST /record/start, POST /record/stop, POST /shutdown)"
     )
 
     pipeline.start()
+    tty_watcher = _TtyQuitWatcher(_request_stop)
+    tty_watcher.start()
 
-    stop_future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-
-    def _request_stop() -> None:
-        if not stop_future.done():
-            stop_future.set_result(None)
-
-    loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, _request_stop)
+            loop.add_signal_handler(sig, _set_stop)
         except NotImplementedError:
             pass
 
@@ -1807,6 +1893,7 @@ async def _run_server(args: argparse.Namespace) -> int:
         pass
     finally:
         print("\n[piano_ws_server] Shutting down...")
+        tty_watcher.stop()
         pipeline.stop()
         await transport.stop()
     return 0

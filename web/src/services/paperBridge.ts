@@ -23,7 +23,8 @@ export type PaperCommandAction =
   | 'set_bend_sim'
   | 'set_source'
   | 'start_recording'
-  | 'stop_recording';
+  | 'stop_recording'
+  | 'shutdown';
 
 export interface PaperBridgeCallbacks {
   onNoteOn?: (midi: number, velocity: number, source: 'paper' | 'midi') => void;
@@ -557,6 +558,72 @@ export class PaperPianoBridge {
       shadowModel: null,
       shadowModelLoaded: false,
       shadowLatencyMs: 0,
+      recording: false,
+      recordingDurationSec: 0,
+      recordingFrames: 0,
+      recordingDir: null,
+    };
+    this.emitStatus();
+  }
+
+  private deriveHttpShutdownUrl(): string | null {
+    if (this.status.videoUrl) {
+      try {
+        const parsed = new URL(this.status.videoUrl);
+        return `${parsed.origin}/shutdown`;
+      } catch {
+        // Fall through to WS URL derivation
+      }
+    }
+    try {
+      const wsParsed = new URL(this.status.wsUrl || DEFAULT_PAPER_WS_URL);
+      const proto = wsParsed.protocol === 'wss:' ? 'https:' : 'http:';
+      const wsPort = wsParsed.port ? Number(wsParsed.port) : 8765;
+      const httpPort = Number.isFinite(wsPort) && wsPort > 0 ? wsPort + 1 : 8766;
+      return `${proto}//${wsParsed.hostname}:${httpPort}/shutdown`;
+    } catch {
+      return 'http://localhost:8766/shutdown';
+    }
+  }
+
+  /**
+   * Cleanly shut down the local Python camera/CV backend:
+   * sends WS action="shutdown" if open, disables auto-reconnect, closes WS,
+   * and fires a best-effort HTTP POST /shutdown so the camera & recordings close cleanly.
+   */
+  public shutdownBackend(): void {
+    this.autoReconnectUrl = null;
+    this.clearTimersInternal();
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'command', action: 'shutdown' }));
+      } catch {
+        // Best-effort WS shutdown
+      }
+    }
+
+    const httpShutdownUrl = this.deriveHttpShutdownUrl();
+    if (httpShutdownUrl && typeof fetch === 'function') {
+      try {
+        void fetch(httpShutdownUrl, { method: 'POST', keepalive: true }).catch(() => {});
+      } catch {
+        // Ignore network errors if backend is already down
+      }
+    }
+
+    this.closeSocketInternal();
+    this.stopSimulationInternal();
+    this.status = {
+      ...this.status,
+      state: 'DISCONNECTED',
+      simulated: false,
+      fps: 0,
+      dotsVisible: 0,
+      keysLocked: 0,
+      videoUrl: null,
+      activeFingers: [],
+      trackedKeys: [],
       recording: false,
       recordingDurationSec: 0,
       recordingFrames: 0,

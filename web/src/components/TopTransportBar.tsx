@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   Plus,
+  Power,
   Repeat,
   RotateCcw,
   SlidersHorizontal,
@@ -60,6 +61,7 @@ export interface TopTransportBarProps {
   onToggleFingerNumbers: () => void;
   onTogglePcShortcuts: () => void;
   onTogglePaperHud: () => void;
+  onExitProject: () => void;
 }
 
 const MODES: Array<{ id: PlayMode; label: string; hint: string }> = [
@@ -124,6 +126,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
   onToggleFingerNumbers,
   onTogglePcShortcuts,
   onTogglePaperHud,
+  onExitProject,
 }) => {
   const [tempoPopoverOpen, setTempoPopoverOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -236,7 +239,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               e.currentTarget.blur();
               onOpenSongLibrary();
             }}
-            className="group flex min-w-0 max-w-[240px] flex-1 items-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1 text-left transition hover:border-sky-400/40 hover:bg-white/[0.08]"
+            className="group flex min-w-0 max-w-[220px] flex-1 items-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1 text-left transition hover:border-sky-400/40 hover:bg-white/[0.08]"
             title={`${song.title} · ${effectiveBpm} BPM — Open Song Library`}
           >
             <ListMusic className="h-3.5 w-3.5 shrink-0 text-sky-400 transition group-hover:text-emerald-300" />
@@ -645,6 +648,21 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
                 </span>
               )
             )}
+          </button>
+
+          {/* Compact Exit Project Button (Q shortcut) */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onExitProject();
+            }}
+            className="flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-rose-400/30 bg-rose-500/12 px-2 text-xs font-semibold text-rose-200 transition hover:border-rose-400/60 hover:bg-rose-500/25 hover:text-white"
+            title="Ieșire din proiect (tasta Q)"
+            aria-label="Exit project (Q)"
+          >
+            <Power className="h-3.5 w-3.5 shrink-0 text-rose-300" />
+            <span className="font-mono text-[10px] font-bold">Q</span>
           </button>
         </div>
       </div>

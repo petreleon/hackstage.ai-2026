@@ -30,6 +30,7 @@ _MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap
 
 CommandCallback = Callable[[Dict[str, Any]], None]
 HealthProvider = Callable[[], Dict[str, Any]]
+ShutdownCallback = Callable[[], None]
 
 
 def _build_ws_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
@@ -187,17 +188,21 @@ class RealtimeTransportServer:
         http_port: int = 8766,
         on_command: Optional[CommandCallback] = None,
         health_provider: Optional[HealthProvider] = None,
+        on_shutdown: Optional[ShutdownCallback] = None,
     ) -> None:
         self.host = host
         self.ws_port = int(ws_port)
         self.http_port = int(http_port)
         self._on_command = on_command
         self._health_provider = health_provider
+        self._on_shutdown = on_shutdown
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws_server: Optional[asyncio.AbstractServer] = None
         self._http_server: Optional[asyncio.AbstractServer] = None
         self._clients: Set[_WSClient] = set()
+        self._mjpeg_writers: Set[asyncio.StreamWriter] = set()
+        self._stopping: bool = False
 
         # Thread-safe latest JPEG frame & cached status/health
         self._frame_lock = threading.Lock()
@@ -243,22 +248,10 @@ class RealtimeTransportServer:
         )
 
     async def stop(self) -> None:
-        """Gracefully close all clients and shut down both servers."""
-        if self._ws_server is not None:
-            self._ws_server.close()
-            try:
-                await self._ws_server.wait_closed()
-            except Exception:
-                pass
-            self._ws_server = None
-
-        if self._http_server is not None:
-            self._http_server.close()
-            try:
-                await self._http_server.wait_closed()
-            except Exception:
-                pass
-            self._http_server = None
+        """Gracefully close all clients, MJPEG streams, and shut down both servers."""
+        self._stopping = True
+        if self._frame_event is not None:
+            self._frame_event.set()
 
         clients = list(self._clients)
         self._clients.clear()
@@ -270,8 +263,29 @@ class RealtimeTransportServer:
                 pass
             await client.close()
 
-        if self._frame_event is not None:
-            self._frame_event.set()
+        mjpeg_writers = list(self._mjpeg_writers)
+        self._mjpeg_writers.clear()
+        for w in mjpeg_writers:
+            try:
+                w.close()
+            except Exception:
+                pass
+
+        if self._ws_server is not None:
+            self._ws_server.close()
+            try:
+                await asyncio.wait_for(self._ws_server.wait_closed(), timeout=1.0)
+            except Exception:
+                pass
+            self._ws_server = None
+
+        if self._http_server is not None:
+            self._http_server.close()
+            try:
+                await asyncio.wait_for(self._http_server.wait_closed(), timeout=1.0)
+            except Exception:
+                pass
+            self._http_server = None
 
     # ------------------------------------------------------------------
     # Thread-safe producers called from the OpenCV/CV capture thread
@@ -518,7 +532,7 @@ class RealtimeTransportServer:
                     "HTTP/1.1 204 No Content\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                    "Access-Control-Allow-Headers: *\r\n"
+                    "Access-Control-Allow-Headers: Content-Type\r\n"
                     "Content-Length: 0\r\n"
                     "Connection: close\r\n"
                     "\r\n"
@@ -528,6 +542,16 @@ class RealtimeTransportServer:
                 return
 
             if method == "POST":
+                if path == "/shutdown":
+                    await self._send_json(writer, 200, {"ok": True, "shuttingDown": True})
+                    if self._on_shutdown is not None:
+                        loop = self._loop
+                        if loop is not None and not loop.is_closed():
+                            loop.call_later(0.05, self._on_shutdown)
+                        else:
+                            self._on_shutdown()
+                    return
+
                 if path == "/record/start":
                     if self._on_command is not None:
                         try:
@@ -585,6 +609,7 @@ class RealtimeTransportServer:
                         "/health",
                         "POST /record/start",
                         "POST /record/stop",
+                        "POST /shutdown",
                     ],
                 },
             )
@@ -691,28 +716,35 @@ class RealtimeTransportServer:
         last_seq = -1
         last_sent_at = 0.0
         min_frame_interval = 1.0 / 32.0  # cap MJPEG flush rate cleanly at ~30 FPS
+        self._mjpeg_writers.add(writer)
+        try:
+            while not self._stopping:
+                jpeg, seq = await self._wait_for_frame(last_seq, timeout=0.5)
+                if self._stopping:
+                    break
+                now = time.monotonic()
+                if jpeg is None:
+                    continue
+                if seq == last_seq and (now - last_sent_at) < 1.0:
+                    continue
 
-        while True:
-            jpeg, seq = await self._wait_for_frame(last_seq, timeout=0.5)
-            now = time.monotonic()
-            if jpeg is None:
-                continue
-            if seq == last_seq and (now - last_sent_at) < 1.0:
-                continue
+                elapsed = now - last_sent_at
+                if elapsed < min_frame_interval and last_sent_at > 0.0:
+                    await asyncio.sleep(min_frame_interval - elapsed)
+                    if self._stopping:
+                        break
 
-            elapsed = now - last_sent_at
-            if elapsed < min_frame_interval and last_sent_at > 0.0:
-                await asyncio.sleep(min_frame_interval - elapsed)
-
-            part_header = (
-                "--frame\r\n"
-                "Content-Type: image/jpeg\r\n"
-                f"Content-Length: {len(jpeg)}\r\n"
-                "\r\n"
-            ).encode("ascii")
-            writer.write(part_header)
-            writer.write(jpeg)
-            writer.write(b"\r\n")
-            await writer.drain()
-            last_seq = seq
-            last_sent_at = time.monotonic()
+                part_header = (
+                    "--frame\r\n"
+                    "Content-Type: image/jpeg\r\n"
+                    f"Content-Length: {len(jpeg)}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+                writer.write(part_header)
+                writer.write(jpeg)
+                writer.write(b"\r\n")
+                await writer.drain()
+                last_seq = seq
+                last_sent_at = time.monotonic()
+        finally:
+            self._mjpeg_writers.discard(writer)

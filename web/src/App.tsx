@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Power } from 'lucide-react';
 import { pianoSynth } from './audio/pianoSynth';
 import { FallingNotesCanvas, type FreeplayNoteBar } from './components/FallingNotesCanvas';
 import { PaperCamHud } from './components/PaperCamHud';
@@ -85,6 +86,7 @@ export const App: React.FC = () => {
   // Drawers & overlays (Paper Piano A4 HUD open by default for immediate live camera view)
   const [libraryOpen, setLibraryOpen] = useState<boolean>(false);
   const [paperHudOpen, setPaperHudOpen] = useState<boolean>(true);
+  const [exited, setExited] = useState<boolean>(false);
   const [paperStatus, setPaperStatus] = useState<PaperStatus>(() =>
     createInitialSimulatedStatus(DEFAULT_PAPER_WS_URL)
   );
@@ -95,6 +97,7 @@ export const App: React.FC = () => {
   libraryOpenRef.current = libraryOpen;
   const playModeRef = useRef<PlayMode>(snapshot.playMode);
   playModeRef.current = snapshot.playMode;
+  const exitedRef = useRef(false);
 
   const rebuildActiveKeys = useCallback(() => {
     const next: Record<number, ActiveKeyState> = {};
@@ -521,7 +524,30 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  // PC Keyboard shortcuts (Space = Play/Pause, R = Restart, 25-key PC_KEY_TO_MIDI)
+  const handleExitProject = useCallback(() => {
+    if (exitedRef.current) return;
+    exitedRef.current = true;
+
+    pianoSynth.stopAll();
+    engineRef.current?.setPlaying(false);
+    clearAllHeldKeys();
+    bridgeRef.current?.shutdownBackend();
+
+    if (typeof fetch === 'function') {
+      void fetch('/__exit', { method: 'POST', keepalive: true }).catch(() => {});
+    }
+
+    setExited(true);
+    window.setTimeout(() => {
+      try {
+        window.close();
+      } catch {
+        // Browser tabs not opened via window.open ignore window.close(); overlay stays visible
+      }
+    }, 180);
+  }, [clearAllHeldKeys]);
+
+  // PC Keyboard shortcuts (Q = Exit project, Space = Play/Pause, R = Restart, 25-key PC_KEY_TO_MIDI)
   useEffect(() => {
     const isEditableTarget = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
@@ -530,8 +556,16 @@ export const App: React.FC = () => {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (exitedRef.current) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isEditableTarget(e.target)) return;
+
+      const lower = e.key.toLowerCase();
+      if (lower === 'q' && !e.repeat) {
+        e.preventDefault();
+        handleExitProject();
+        return;
+      }
 
       if (e.code === 'Space') {
         if (!libraryOpenRef.current) {
@@ -543,7 +577,6 @@ export const App: React.FC = () => {
         return;
       }
 
-      const lower = e.key.toLowerCase();
       if (lower === 'r' && !e.repeat && !libraryOpenRef.current) {
         e.preventDefault();
         handleRestart();
@@ -584,7 +617,7 @@ export const App: React.FC = () => {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
     };
-  }, [handleRestart, handleTogglePlay, triggerUserNoteOff, triggerUserNoteOn]);
+  }, [handleExitProject, handleRestart, handleTogglePlay, triggerUserNoteOff, triggerUserNoteOn]);
 
   // Piano keyboard pointer handlers
   const handleKeyboardDown = useCallback(
@@ -652,6 +685,7 @@ export const App: React.FC = () => {
         onToggleFingerNumbers={() => setShowFingerNumbers((v) => !v)}
         onTogglePcShortcuts={() => setShowPcShortcuts((v) => !v)}
         onTogglePaperHud={() => setPaperHudOpen((v) => !v)}
+        onExitProject={handleExitProject}
       />
 
       {/* Main Falling-Notes Synthesia Stage (1:1 horizontal alignment with keyboard below) */}
@@ -737,6 +771,28 @@ export const App: React.FC = () => {
         onSelectSong={handleSelectSong}
         onImportSong={handleImportSong}
       />
+
+      {/* Full-Screen Studio Exit Overlay when user presses Q or clicks Exit */}
+      {exited && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-[#07090f]/96 px-6 backdrop-blur-xl"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Proiect închis"
+        >
+          <div className="w-full max-w-md rounded-3xl border border-white/12 bg-[#0d1424]/95 p-8 text-center shadow-[0_24px_80px_rgba(0,0,0,0.85)]">
+            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-rose-500/15 ring-1 ring-rose-400/40 shadow-[0_0_24px_rgba(244,63,94,0.22)]">
+              <Power className="h-7 w-7 text-rose-300" />
+            </div>
+            <h1 className="text-xl font-semibold tracking-tight text-white">
+              Proiect închis (<span className="font-mono text-rose-300">Q</span>)
+            </h1>
+            <p className="mt-2.5 text-sm leading-relaxed text-slate-300">
+              Camera, înregistrarea și serverele locale au fost oprite. Poți închide acest tab.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
