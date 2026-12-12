@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Google Colab A100 GPU trainer (v2.1) for BentContactShadowNet.
+"""Google Colab A100 GPU trainer (v2.2) for BentContactShadowNet.
 
-Trains `BentContactShadowNet` (dual-head FP32 + full-INT8 LiteRT) across:
-  1. All 7 real recorded sessions in `/content/drive/MyDrive/piano_v8/real_train_v80.npz`
-     - Train (6 sessions): 1504, 1730, 2013, 2156_v414, 1425_v51, blackkeys
-       (+ arch/crease/wave bent-paper warps)
-     - Held-out Val: session_20261202_1815 (flat + arch-bent)
-  2. Audited blue-lit front-facing hackathon stage recording
-     `recordings/session_20261212_145311/` (frames 0..405 train, 414..690 val_stage_blue)
+Trains `BentContactShadowNet` (dual-head FP32 + full-INT8 LiteRT) with strictly
+session-disjoint multi-domain evaluation & anti-overfitting regularization:
+  - Train pool:
+      1. 6 real sessions in `/content/drive/MyDrive/piano_v8/real_train_v80.npz`
+         (1504, 1730, 2013, 2156_v414, 1425_v51, blackkeys + arch/crease/wave warps)
+      2. Live bent+flat demo session `recordings/session_20261212_163636/` (2x weight)
+  - Strictly Unseen Held-Out Validation (ZERO training leakage):
+      1. `session_20261202_1815` (warm overhead, flat + arch-bent)
+      2. 100% of `recordings/session_20261212_145311/` (f=0..690, blue stage + black keys)
 
-Implements Actions 1–4 from `docs/TRAINING_ARCHITECTURE_AND_FEEDBACK.md`:
-  - Paper-anchored white-balanced crop extraction (`backend/contact_shadow_features.py`)
-  - Action 1: Cool-blue / stage-LED chromaticity & diagonal spotlight glare augmentation
-  - Action 2: Front-facing / back-lit proximal-shadow contact augmentation
-  - Action 3: Black-key oversampling (2.5x) + multi-domain calibration + white/black metrics
-  - Action 4: Audited visual supervision from `recordings/session_20261212_145311/`
+Anti-overfitting & generalization upgrades (v2.2):
+  - L2 weight decay (`AdamW` + `L2(1e-4)`), `SpatialDropout2D(0.12)`, head dropout
+  - 3-epoch linear warmup + CosineDecay schedule
+  - Binary cross-entropy label smoothing (`0.05`)
+  - Weight EMA (`decay=0.985`, evaluated alongside raw weights)
+  - Random 2D crop shift (`+-3 px`), peripheral `8x8` cutout, LED/glare & back-lit augs
 """
 
 from __future__ import annotations
@@ -71,6 +73,7 @@ from backend.train_contact_shadow_metal import (  # noqa: E402
 )
 
 DEFAULT_NPZ_PATH = Path("/content/drive/MyDrive/piano_v8/real_train_v80.npz")
+DEFAULT_LIVE_TRAIN_SESSION_DIR = REPO_ROOT / "recordings" / "session_20261212_163636"
 DEFAULT_STAGE_SESSION_DIR = REPO_ROOT / "recordings" / "session_20261212_145311"
 DEFAULT_HAND_TASK_PATH = Path("/content/hand_landmarker.task")
 DEFAULT_MODELS_DIR = BACKEND_DIR / "models"
@@ -86,7 +89,7 @@ DEFAULT_TRAIN_SESSIONS: Tuple[str, ...] = (
 )
 DEFAULT_VAL_SESSIONS: Tuple[str, ...] = ("session_20261202_1815",)
 
-MODEL_VERSION = "BentContactShadowNet-v2.1-colab-a100"
+MODEL_VERSION = "BentContactShadowNet-v2.2-colab-a100"
 UPSCALE_FACTOR = 3
 
 _CANON_KEY_QUADS: Dict[int, np.ndarray] = build_canonical_key_quads_norm()
@@ -657,27 +660,244 @@ def _build_stage_gt_maps() -> Tuple[Dict[int, Set[int]], Set[int]]:
     return press_by_f, hover_frames
 
 
-def extract_stage_session_splits(
+def extract_live_events_session(
+    live_dir: Path,
+    cache_dir: Path,
+    *,
+    seed: int = 42,
+) -> Dict[str, np.ndarray]:
+    """Extract sustained-run touch & clean hover samples from live bent+flat session_20261212_163636."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key_str = f"live:{live_dir}:v5_live_163636"
+    cache_file = cache_dir / f"live_{hashlib.sha1(key_str.encode()).hexdigest()[:12]}.npz"
+    if cache_file.exists():
+        d = np.load(cache_file)
+        print(
+            f"[LiveTrain] Loaded cached {cache_file.name}: "
+            f"N={len(d['y'])} (pos={int(d['y'].sum())}, neg={int((d['y']==0).sum())})"
+        )
+        return {k: d[k] for k in d.files}
+
+    video_path = live_dir / "raw_cam.mp4"
+    events_path = live_dir / "events.jsonl"
+    if not video_path.exists() or not events_path.exists():
+        raise FileNotFoundError(f"Missing live recording assets in {live_dir}")
+
+    events_by_f: Dict[int, Dict[str, Any]] = {}
+    with events_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                ev = json.loads(line)
+                events_by_f[int(ev.get("frame", len(events_by_f)))] = ev
+
+    cap = cv2.VideoCapture(str(video_path))
+    frames_bgr: Dict[int, np.ndarray] = {}
+    fi = 0
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        frames_bgr[fi] = fr
+        fi += 1
+    cap.release()
+    fh_px, fw_px = frames_bgr[0].shape[:2]
+
+    keys_by_midi_by_f = _track_stage_keys_per_frame(frames_bgr)
+
+    # Sustained-run filtering per finger ID (matches train_contact_shadow_metal.py)
+    pressed_runs: Dict[int, List[List[int]]] = defaultdict(list)
+    pressed_set_by_fid: Dict[int, Set[int]] = defaultdict(set)
+    active_frame_set: Set[int] = set()
+    finger_rec_by_ff: Dict[Tuple[int, int], Dict[str, Any]] = {}
+
+    for idx_f in sorted(events_by_f.keys()):
+        ev = events_by_f[idx_f]
+        if ev.get("active_midis"):
+            active_frame_set.add(idx_f)
+        for fg in ev.get("fingers") or []:
+            fid = int(fg.get("id", -1))
+            if fid < 0 or not fg.get("tip_px"):
+                continue
+            finger_rec_by_ff[(idx_f, fid)] = fg
+            if bool(fg.get("pressed", False)) and fg.get("midi") is not None:
+                pressed_set_by_fid[fid].add(idx_f)
+                runs = pressed_runs[fid]
+                if runs and idx_f <= runs[-1][-1] + 2:
+                    runs[-1].append(idx_f)
+                else:
+                    runs.append([idx_f])
+
+    specs_by_f: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    seen_ff: Set[Tuple[int, int]] = set()
+
+    for fid, runs in pressed_runs.items():
+        for run in runs:
+            if len(run) < 2:
+                continue
+            chosen = run[1:-1] if len(run) >= 4 else run
+            for idx_f in chosen:
+                if idx_f not in frames_bgr or (idx_f, fid) in seen_ff:
+                    continue
+                seen_ff.add((idx_f, fid))
+                fg = finger_rec_by_ff[(idx_f, fid)]
+                ev = events_by_f[idx_f]
+                midi_v = int(fg["midi"])
+                is_bent_f = bool(ev.get("is_bent", False))
+                is_blk = 1 if midi_v in _BLACK_MIDIS else 0
+                specs_by_f[idx_f].append(
+                    {
+                        "tip_px": np.array(fg["tip_px"], dtype=np.float32),
+                        "y": 1,
+                        "midi": midi_v,
+                        "is_bent_src": is_bent_f,
+                        "weight": 2.5 if (is_bent_f or is_blk) else 2.0,
+                        "is_black_key": is_blk,
+                    }
+                )
+
+    for idx_f in sorted(events_by_f.keys()):
+        if idx_f not in frames_bgr:
+            continue
+        ev = events_by_f[idx_f]
+        is_empty_active = len(ev.get("active_midis") or []) == 0
+        far_from_active = not any((idx_f + d) in active_frame_set for d in range(-4, 5))
+        for fg in ev.get("fingers") or []:
+            fid = int(fg.get("id", -1))
+            if fid < 0 or (idx_f, fid) in seen_ff or not fg.get("tip_px"):
+                continue
+            sp_val = float(fg.get("shadow_prob", 0.0))
+            if bool(fg.get("pressed", False)):
+                continue
+            pset = pressed_set_by_fid.get(fid, set())
+            if any((idx_f + d) in pset for d in range(-3, 4)):
+                continue
+            if not (sp_val <= 0.35 or (is_empty_active and far_from_active)):
+                continue
+            seen_ff.add((idx_f, fid))
+            midi_v = int(fg["midi"]) if fg.get("midi") is not None else None
+            is_blk = 1 if (midi_v in _BLACK_MIDIS) else 0
+            specs_by_f[idx_f].append(
+                {
+                    "tip_px": np.array(fg["tip_px"], dtype=np.float32),
+                    "y": 0,
+                    "midi": midi_v,
+                    "is_bent_src": bool(ev.get("is_bent", False)),
+                    "weight": 1.5,
+                    "is_black_key": is_blk,
+                }
+            )
+
+    rng = np.random.default_rng(seed)
+    crops_l: List[np.ndarray] = []
+    phys_l: List[np.ndarray] = []
+    masks_l: List[np.ndarray] = []
+    y_l: List[int] = []
+    w_l: List[float] = []
+    bent_l: List[int] = []
+    black_l: List[int] = []
+    bent_pos_count = 0
+    flat_pos_count = 0
+
+    for idx_f in sorted(specs_by_f.keys()):
+        fr = frames_bgr[idx_f]
+        keys_by_midi = keys_by_midi_by_f[idx_f]
+        ev = events_by_f[idx_f]
+        is_bent_src = bool(ev.get("is_bent", False))
+        # Do not double-warp already-bent frames; augment flat frames with arch/crease warps
+        b_modes = ("none",) if is_bent_src else ("none", "arch", "crease")
+
+        for bm in b_modes:
+            if bm == "none":
+                work_fr = fr
+                is_bent_flag = 1 if is_bent_src else 0
+            else:
+                work_fr = apply_paper_bend_warp(fr, bm, strength=1.0)
+                is_bent_flag = 1
+
+            for sp in specs_by_f[idx_f]:
+                tip = sp["tip_px"].astype(np.float32).copy()
+                kq = keys_by_midi.get(int(sp["midi"])) if sp["midi"] is not None else None
+                if kq is not None:
+                    kq = kq.astype(np.float32).copy()
+
+                if bm != "none":
+                    tip = warp_points_forward(tip.reshape(1, 2), fw_px, fh_px, bm, strength=1.0)[0]
+                    if kq is not None:
+                        kq = warp_points_forward(kq, fw_px, fh_px, bm, strength=1.0)
+
+                s_est = 22.0
+                if kq is not None:
+                    kw = 0.5 * (
+                        float(np.linalg.norm(kq[1] - kq[0]))
+                        + float(np.linalg.norm(kq[2] - kq[3]))
+                    )
+                    s_est = max(0.42 * kw, 12.0)
+
+                jit = rng.uniform(-0.12, 0.12, size=2).astype(np.float32) * s_est
+                tip = tip + jit
+
+                use_kq = kq if rng.random() > 0.25 else None
+                crop, phys, pmask = extract_bent_contact_shadow_crop(
+                    work_fr,
+                    tip_px=tip,
+                    dip_px=None,
+                    key_quad_px=use_kq,
+                    finger_scale_px=None,
+                )
+                y_val = int(sp["y"])
+                if y_val == 1:
+                    if is_bent_flag:
+                        bent_pos_count += 1
+                    else:
+                        flat_pos_count += 1
+
+                crops_l.append(crop)
+                phys_l.append(phys)
+                masks_l.append(pmask if y_val == 1 else np.zeros_like(pmask))
+                y_l.append(y_val)
+                w_l.append(float(sp["weight"]))
+                bent_l.append(is_bent_flag)
+                black_l.append(int(sp["is_black_key"]))
+
+    out = {
+        "crops": np.stack(crops_l, axis=0).astype(np.float32),
+        "phys": np.stack(phys_l, axis=0).astype(np.float32),
+        "masks": np.stack(masks_l, axis=0).astype(np.float32),
+        "y": np.array(y_l, dtype=np.float32),
+        "weights": np.array(w_l, dtype=np.float32),
+        "is_bent": np.array(bent_l, dtype=np.int32),
+        "is_black_key": np.array(black_list := black_l, dtype=np.int32),
+    }
+    del black_list
+    np.savez_compressed(cache_file, **out)
+    print(
+        f"[LiveTrain] Extracted {live_dir.name}: N={len(out['y'])} "
+        f"(pos={int(out['y'].sum())} [bent={bent_pos_count}, flat={flat_pos_count}], "
+        f"neg={int((out['y']==0).sum())})"
+    )
+    return out
+
+
+def extract_stage_val_full(
     stage_dir: Path,
     hand_task_path: Path,
     cache_dir: Path,
     *,
     seed: int = 42,
-) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
-    """Extract stage_train (f=0..405) and stage_val (f=414..690) from audited session_20261212_145311."""
+) -> Dict[str, np.ndarray]:
+    """Extract 100% of audited session_20261212_145311 (f=0..690) strictly as unseen val_stage_blue."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key_str = f"stage:{stage_dir}:v4_clean_stage"
+    key_str = f"stage_full:{stage_dir}:v5_full_val_145311"
     cache_file = cache_dir / f"stage_{hashlib.sha1(key_str.encode()).hexdigest()[:12]}.npz"
     if cache_file.exists():
         d = np.load(cache_file)
-        tr = {k[3:]: d[k] for k in d.files if k.startswith("tr_")}
-        va = {k[3:]: d[k] for k in d.files if k.startswith("va_")}
+        va = {k: d[k] for k in d.files}
         print(
-            f"[Stage] Loaded cached {cache_file.name}: "
-            f"train N={len(tr['y'])} (pos={int(tr['y'].sum())}, neg={int((tr['y']==0).sum())}) | "
-            f"val N={len(va['y'])} (pos={int(va['y'].sum())}, neg={int((va['y']==0).sum())})"
+            f"[StageValFull] Loaded cached {cache_file.name}: "
+            f"N={len(va['y'])} (pos={int(va['y'].sum())}, neg={int((va['y']==0).sum())})"
         )
-        return tr, va
+        return va
 
     video_path = stage_dir / "raw_cam.mp4"
     events_path = stage_dir / "events.jsonl"
@@ -985,29 +1205,128 @@ def extract_stage_session_splits(
             "is_black_key": np.array(black_l, dtype=np.int32),
         }
 
-    tr = _collect_split(0, 405, ("none", "arch", "crease"), is_train=True)
-    va = _collect_split(406, 690, ("none",), is_train=False)
+    va = _collect_split(0, 690, ("none",), is_train=False)
 
     print(
-        f"[Stage] Extracted stage_train N={len(tr['y'])} "
-        f"(pos={int(tr['y'].sum())}, neg={int((tr['y']==0).sum())}, "
-        f"black_pos={int(((tr['y']>0.5)&(tr['is_black_key']==1)).sum())})"
-    )
-    print(
-        f"[Stage] Extracted stage_val   N={len(va['y'])} "
+        f"[StageValFull] Extracted unseen {stage_dir.name} (f=0..690): N={len(va['y'])} "
         f"(pos={int(va['y'].sum())}, neg={int((va['y']==0).sum())}, "
         f"black_pos={int(((va['y']>0.5)&(va['is_black_key']==1)).sum())})"
     )
 
-    packed = {f"tr_{k}": v for k, v in tr.items()}
-    packed.update({f"va_{k}": v for k, v in va.items()})
-    np.savez_compressed(cache_file, **packed)
-    return tr, va
+    np.savez_compressed(cache_file, **va)
+    return va
 
 
 # ---------------------------------------------------------------------------
-# Action 1, 2, 3 Augmentations & Multi-Domain Calibration
+# Regularized Network, Anti-Overfitting Augmentations & Warmup+Cosine+EMA
 # ---------------------------------------------------------------------------
+def _ds_block_reg(
+    layers: Any,
+    x: Any,
+    out_ch: int,
+    *,
+    stride: int = 1,
+    expand: int = 2,
+    reg: Any = None,
+    name: str = "blk",
+) -> Any:
+    """MobileNetV2 inverted residual block with L2 kernel regularization."""
+    in_ch = int(x.shape[-1])
+    mid_ch = max(in_ch * expand, out_ch)
+    shortcut = x
+
+    if expand > 1:
+        x = layers.Conv2D(
+            mid_ch, 1, padding="same", use_bias=False, kernel_regularizer=reg, name=f"{name}_exp"
+        )(x)
+        x = layers.BatchNormalization(name=f"{name}_exp_bn")(x)
+        x = layers.ReLU(6.0, name=f"{name}_exp_act")(x)
+
+    x = layers.DepthwiseConv2D(
+        3, strides=stride, padding="same", use_bias=False, name=f"{name}_dw"
+    )(x)
+    x = layers.BatchNormalization(name=f"{name}_dw_bn")(x)
+    x = layers.ReLU(6.0, name=f"{name}_dw_act")(x)
+
+    x = layers.Conv2D(
+        out_ch, 1, padding="same", use_bias=False, kernel_regularizer=reg, name=f"{name}_pw"
+    )(x)
+    x = layers.BatchNormalization(name=f"{name}_pw_bn")(x)
+
+    if stride == 1 and in_ch == out_ch:
+        x = layers.Add(name=f"{name}_add")([shortcut, x])
+    return x
+
+
+def build_bent_contact_shadow_net_reg(tf: Any, l2_weight: float = 1e-4) -> Any:
+    """Build regularized `BentContactShadowNet` (195,202 params, L2 + SpatialDropout2D)."""
+    layers = tf.keras.layers
+    reg = tf.keras.regularizers.L2(l2_weight)
+
+    crop_in = tf.keras.Input(shape=(CROP_SIZE, CROP_SIZE, CROP_CHANNELS), dtype="float32", name="crop")
+    phys_in = tf.keras.Input(shape=(PHYS_DIM,), dtype="float32", name="phys")
+
+    x = layers.Conv2D(
+        24, 3, strides=2, padding="same", use_bias=False, kernel_regularizer=reg, name="stem_conv"
+    )(crop_in)
+    x = layers.BatchNormalization(name="stem_bn")(x)
+    x = layers.ReLU(6.0, name="stem_act")(x)
+
+    x = _ds_block_reg(layers, x, 48, stride=2, expand=2, reg=reg, name="s1_down")
+    f16 = _ds_block_reg(layers, x, 48, stride=1, expand=2, reg=reg, name="s1_res")
+
+    x = _ds_block_reg(layers, f16, 80, stride=2, expand=2, reg=reg, name="s2_down")
+    f8 = _ds_block_reg(layers, x, 80, stride=1, expand=2, reg=reg, name="s2_res")
+    f8_reg = layers.SpatialDropout2D(0.12, name="s2_sdrop")(f8)
+
+    x = _ds_block_reg(layers, f8_reg, 128, stride=2, expand=2, reg=reg, name="s3_down")
+    f4 = _ds_block_reg(layers, x, 128, stride=1, expand=2, reg=reg, name="s3_res")
+    f4_reg = layers.SpatialDropout2D(0.12, name="s3_sdrop")(f4)
+
+    f8_up = layers.Conv2D(
+        32, 1, padding="same", use_bias=False, kernel_regularizer=reg, name="mask_f8_proj"
+    )(f8_reg)
+    f8_up = layers.BatchNormalization(name="mask_f8_bn")(f8_up)
+    f8_up = layers.ReLU(6.0, name="mask_f8_act")(f8_up)
+    f8_up = layers.UpSampling2D(size=(2, 2), interpolation="nearest", name="mask_f8_up")(f8_up)
+
+    m_feat = layers.Concatenate(name="mask_fuse")([f16, f8_up])
+    m_feat = layers.DepthwiseConv2D(3, padding="same", use_bias=False, name="mask_dw")(m_feat)
+    m_feat = layers.BatchNormalization(name="mask_dw_bn")(m_feat)
+    m_feat = layers.ReLU(6.0, name="mask_dw_act")(m_feat)
+    m_feat = layers.Conv2D(
+        32, 1, padding="same", use_bias=False, kernel_regularizer=reg, name="mask_pw"
+    )(m_feat)
+    m_feat = layers.BatchNormalization(name="mask_pw_bn")(m_feat)
+    m_feat = layers.ReLU(6.0, name="mask_pw_act")(m_feat)
+    shadow_mask = layers.Conv2D(
+        1, 1, padding="same", activation="sigmoid", kernel_regularizer=reg, name="shadow_mask"
+    )(m_feat)
+
+    vis_avg = layers.GlobalAveragePooling2D(name="vis_gap")(f4_reg)
+    vis_max = layers.GlobalMaxPooling2D(name="vis_gmp")(f4_reg)
+    vis = layers.Concatenate(name="vis_pool")([vis_avg, vis_max])
+    vis = layers.Dropout(0.30, name="vis_drop")(vis)
+    vis = layers.Dense(64, activation="relu", kernel_regularizer=reg, name="vis_fc")(vis)
+
+    ph = layers.Dense(24, activation="relu", kernel_regularizer=reg, name="phys_fc1")(phys_in)
+    ph = layers.Dense(24, activation="relu", kernel_regularizer=reg, name="phys_fc2")(ph)
+
+    m_avg = layers.GlobalAveragePooling2D(name="mask_gap")(shadow_mask)
+    m_max = layers.GlobalMaxPooling2D(name="mask_gmp")(shadow_mask)
+
+    fused = layers.Concatenate(name="head_fuse")([vis, ph, m_avg, m_max])
+    fused = layers.Dense(48, activation="relu", kernel_regularizer=reg, name="head_fc")(fused)
+    fused = layers.Dropout(0.25, name="head_drop")(fused)
+    contact_logit = layers.Dense(
+        1, activation=None, kernel_regularizer=reg, name="contact_logit"
+    )(fused)
+
+    return tf.keras.Model(
+        inputs={"crop": crop_in, "phys": phys_in},
+        outputs={"contact_logit": contact_logit, "shadow_mask": shadow_mask},
+        name="BentContactShadowNet",
+    )
 def build_augmented_dataset_v2(
     tf: Any,
     data: Dict[str, np.ndarray],
@@ -1075,12 +1394,37 @@ def build_augmented_dataset_v2(
         crop = tf.where(do_flip, tf.reverse(crop, axis=[2]), crop)
         m_tgt = tf.where(do_flip, tf.reverse(m_tgt, axis=[2]), m_tgt)
 
+        # 1.5 Random 2D shift (+-3 px on 64x64 crop, p=0.50) via symmetric pad + slice
+        shift_on = tf.random.uniform([]) < 0.50
+        padded_c = tf.pad(crop, [[0, 0], [3, 3], [3, 3], [0, 0]], mode="SYMMETRIC")
+        oy = tf.random.uniform([], 0, 7, dtype=tf.int32)
+        ox = tf.random.uniform([], 0, 7, dtype=tf.int32)
+        shifted_c = padded_c[:, oy : oy + CROP_SIZE, ox : ox + CROP_SIZE, :]
+        crop = tf.cond(shift_on, lambda: shifted_c, lambda: crop)
+
+        # 1.6 Random small peripheral 8x8 cutout outside central contact core (p=0.30)
+        cut_on = tf.cast(tf.random.uniform([B, 1, 1]) < 0.30, tf.float32)
+        ang_c = tf.random.uniform([B, 1, 1], -math.pi, math.pi)
+        rad_c = tf.random.uniform([B, 1, 1], 0.56, 0.88)
+        cx_c = rad_c * tf.cos(ang_c)
+        cy_c = rad_c * tf.sin(ang_c)
+        cut_box = cut_on * tf.cast(
+            tf.logical_and(tf.abs(xx - cx_c) < 0.125, tf.abs(yy - cy_c) < 0.125),
+            tf.float32,
+        )
+
         rgb = crop[:, :, :, 0:3]
         sh_op = crop[:, :, :, 3]
         pen_sh = crop[:, :, :, 4]
         core_z = crop[:, :, :, 5]
         seam_g = crop[:, :, :, 6]
         geom = crop[:, :, :, 7]
+
+        rgb = rgb * (1.0 - cut_box[:, :, :, None]) + 0.50 * cut_box[:, :, :, None]
+        sh_op = sh_op * (1.0 - cut_box)
+        pen_sh = pen_sh * (1.0 - cut_box)
+        core_z = core_z * (1.0 - cut_box)
+        seam_g = seam_g * (1.0 - cut_box)
 
         # 2. Curved 2nd-order bent-paper residual lighting ramp (65%)
         ramp_on = tf.cast(tf.random.uniform([B, 1, 1]) < 0.65, tf.float32)
@@ -1233,7 +1577,7 @@ def build_augmented_dataset_v2(
             axis=-1,
         )
 
-        p = p + tf.random.normal(tf.shape(p), stddev=0.012)
+        p = p + tf.random.normal(tf.shape(p), stddev=0.020)
 
         crop_out = tf.stack(
             [rgb[:, :, :, 0], rgb[:, :, :, 1], rgb[:, :, :, 2], sh_op, pen_sh, core_z, seam_g, geom],
@@ -1288,7 +1632,12 @@ def fit_weighted_temperature_and_threshold(
         m_1815 = compute_binary_metrics(y[:split_idx], cal_probs[:split_idx], float(thr))
         if has_stage:
             m_stage = compute_binary_metrics(y[split_idx:], cal_probs[split_idx:], float(thr))
-            obj = 0.70 * m_1815["f1"] + 0.30 * m_stage["f1"] - 0.60 * max(0.0, m_1815["hover_fpr"] - 0.045)
+            obj = (
+                0.70 * m_1815["f1"]
+                + 0.30 * m_stage["f1"]
+                - 0.60 * max(0.0, m_1815["hover_fpr"] - 0.040)
+                - 0.35 * max(0.0, m_stage["hover_fpr"] - 0.100)
+            )
         else:
             obj = m_1815["f1"] - 0.60 * max(0.0, m_1815["hover_fpr"] - 0.045)
         if obj > best_obj:
@@ -1306,8 +1655,9 @@ def _concat_splits(splits: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndar
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v2.1 on Colab A100")
+    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v2.2 on Colab A100")
     parser.add_argument("--npz-path", type=Path, default=DEFAULT_NPZ_PATH)
+    parser.add_argument("--live-train-session-dir", type=Path, default=DEFAULT_LIVE_TRAIN_SESSION_DIR)
     parser.add_argument("--stage-session-dir", type=Path, default=DEFAULT_STAGE_SESSION_DIR)
     parser.add_argument("--hand-task-path", type=Path, default=DEFAULT_HAND_TASK_PATH)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
@@ -1317,9 +1667,9 @@ def main() -> int:
         type=Path,
         default=Path(tempfile.gettempdir()) / "bent_contact_shadow_colab_v3_cache",
     )
-    parser.add_argument("--epochs", type=int, default=35)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=1.2e-3)
+    parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -1345,7 +1695,8 @@ def main() -> int:
     print("=" * 72)
     print(f"[{MODEL_VERSION}] TensorFlow {tf.__version__} | Device: {device_label} ({device_str})")
     print(f"  NPZ dataset   : {args.npz_path}")
-    print(f"  Stage session : {args.stage_session_dir}")
+    print(f"  Live train    : {args.live_train_session_dir}")
+    print(f"  Unseen stage  : {args.stage_session_dir} (100% held-out)")
     print("=" * 72)
 
     npz_data = np.load(args.npz_path, allow_pickle=True)
@@ -1378,21 +1729,26 @@ def main() -> int:
         seed=args.seed + 2,
     )
 
-    stage_train, val_stage_blue = extract_stage_session_splits(
-        args.stage_session_dir,
-        args.hand_task_path,
+    live_163636 = extract_live_events_session(
+        args.live_train_session_dir,
         args.cache_dir,
         seed=args.seed + 3,
     )
+    val_stage_blue = extract_stage_val_full(
+        args.stage_session_dir,
+        args.hand_task_path,
+        args.cache_dir,
+        seed=args.seed + 4,
+    )
 
-    train_data = _concat_splits([train_npz, stage_train, stage_train])
+    train_data = _concat_splits([train_npz, live_163636, live_163636])
     val_1815_all = _concat_splits([val_1815_flat, val_1815_arch])
     val_multi_all = _concat_splits([val_1815_flat, val_1815_arch, val_stage_blue])
 
     print(
         f"[Pool] Combined train N={len(train_data['y'])} "
         f"(pos={int(train_data['y'].sum())}, neg={int((train_data['y']==0).sum())}) | "
-        f"val_1815={len(val_1815_all['y'])}, val_stage_blue={len(val_stage_blue['y'])}"
+        f"val_1815={len(val_1815_all['y'])}, val_stage_blue_unseen={len(val_stage_blue['y'])}"
     )
 
     train_ds = build_augmented_dataset_v2(tf, train_data, batch_size=args.batch_size, training=True)
@@ -1409,17 +1765,32 @@ def main() -> int:
     )
 
     with tf.device(device_str):
-        model = build_bent_contact_shadow_net(tf)
+        model = build_bent_contact_shadow_net_reg(tf, l2_weight=1e-4)
         total_params = int(model.count_params())
-        print(f"[Model] BentContactShadowNet total_params = {total_params:,}")
+        print(f"[Model] BentContactShadowNet (reg) total_params = {total_params:,}")
 
         steps_per_epoch = max(1, math.ceil(len(train_data["y"]) / float(args.batch_size)))
-        lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
+        warmup_steps = steps_per_epoch * 3
+        total_steps = steps_per_epoch * args.epochs
+        cosine_sched = tf.keras.optimizers.schedules.CosineDecay(
             initial_learning_rate=args.lr,
-            decay_steps=steps_per_epoch * args.epochs,
-            alpha=0.04,
+            decay_steps=max(1, total_steps - warmup_steps),
+            alpha=0.03,
         )
-        optimizer = tf.keras.optimizers.Adam(learning_rate=lr_schedule, clipnorm=1.0)
+
+        class _WarmupCosineSchedule(tf.keras.optimizers.schedules.LearningRateSchedule):
+            def __call__(self, step):
+                step_f = tf.cast(step, tf.float32)
+                wu_f = tf.cast(max(1, warmup_steps), tf.float32)
+                wu_lr = 1e-4 + (float(args.lr) - 1e-4) * (step_f / wu_f)
+                dec_lr = cosine_sched(tf.maximum(0.0, step_f - wu_f))
+                return tf.where(step_f < wu_f, wu_lr, dec_lr)
+
+        optimizer = tf.keras.optimizers.AdamW(
+            learning_rate=_WarmupCosineSchedule(),
+            weight_decay=2e-4,
+            clipnorm=1.0,
+        )
 
         def mask_bce_mse_loss(y_true: Any, y_pred: Any) -> Any:
             bce = tf.keras.losses.binary_crossentropy(y_true, y_pred)
@@ -1429,7 +1800,9 @@ def main() -> int:
         model.compile(
             optimizer=optimizer,
             loss={
-                "contact_logit": tf.keras.losses.BinaryCrossentropy(from_logits=True),
+                "contact_logit": tf.keras.losses.BinaryCrossentropy(
+                    from_logits=True, label_smoothing=0.05
+                ),
                 "shadow_mask": mask_bce_mse_loss,
             },
             loss_weights={"contact_logit": 1.0, "shadow_mask": 0.45},
@@ -1440,58 +1813,99 @@ def main() -> int:
             },
         )
 
+        ema_decay = 0.985
         state: Dict[str, Any] = {
             "best_score": -1.0,
             "best_qualified": False,
             "best_weights": None,
             "best_epoch": 0,
+            "ema_used": False,
+            "ema_weights": None,
+            "cur_epoch": 0,
             "t_ep": time.perf_counter(),
         }
         n_f = len(val_1815_flat["y"])
 
+        def _eval_weights(w_list: Optional[List[np.ndarray]]) -> Tuple[Dict[str, float], float, float, float]:
+            if w_list is not None:
+                model.set_weights(w_list)
+            preds_1815 = model.predict(val_1815_ds, verbose=0)
+            probs_1815 = _sigmoid(preds_1815["contact_logit"].ravel())
+            m_1815 = compute_binary_metrics(val_1815_all["y"], probs_1815, threshold=0.5)
+            auc_flat = compute_auroc(val_1815_flat["y"], probs_1815[:n_f])
+            auc_arch = compute_auroc(val_1815_arch["y"], probs_1815[n_f:])
+            auc_stage = 0.0
+            if val_stage_ds is not None and has_stage_val:
+                preds_st = model.predict(val_stage_ds, verbose=0)
+                probs_st = _sigmoid(preds_st["contact_logit"].ravel())
+                auc_stage = compute_auroc(val_stage_blue["y"], probs_st)
+            return m_1815, auc_flat, auc_arch, auc_stage
+
         class _ValCallback(tf.keras.callbacks.Callback):
             def on_epoch_begin(self, epoch: int, logs: Any = None) -> None:
                 state["t_ep"] = time.perf_counter()
+                state["cur_epoch"] = epoch
+
+            def on_train_batch_end(self, batch: int, logs: Any = None) -> None:
+                if state["cur_epoch"] < 2:
+                    return
+                cur_w = self.model.get_weights()
+                if state["ema_weights"] is None:
+                    state["ema_weights"] = [w.copy() for w in cur_w]
+                else:
+                    for idx_w, w in enumerate(cur_w):
+                        ew = state["ema_weights"][idx_w]
+                        if np.issubdtype(w.dtype, np.floating):
+                            ew *= ema_decay
+                            ew += (1.0 - ema_decay) * w
+                        else:
+                            state["ema_weights"][idx_w] = w.copy()
 
             def on_epoch_end(self, epoch: int, logs: Any = None) -> None:
                 ep = epoch + 1
                 logs = logs or {}
                 tr_loss = float(logs.get("loss", 0.0))
-                preds_1815 = self.model.predict(val_1815_ds, verbose=0)
-                probs_1815 = _sigmoid(preds_1815["contact_logit"].ravel())
-                m_1815 = compute_binary_metrics(val_1815_all["y"], probs_1815, threshold=0.5)
-                auc_flat = compute_auroc(val_1815_flat["y"], probs_1815[:n_f])
-                auc_arch = compute_auroc(val_1815_arch["y"], probs_1815[n_f:])
+                raw_weights = [w.copy() for w in self.model.get_weights()]
 
-                auc_stage = 0.0
-                if val_stage_ds is not None and has_stage_val:
-                    preds_st = self.model.predict(val_stage_ds, verbose=0)
-                    probs_st = _sigmoid(preds_st["contact_logit"].ravel())
-                    auc_stage = compute_auroc(val_stage_blue["y"], probs_st)
-                    score = 0.70 * m_1815["auroc"] + 0.30 * auc_stage
-                    qualified = (m_1815["auroc"] >= 0.975) and (auc_stage >= 0.82)
-                else:
-                    score = m_1815["auroc"]
-                    qualified = m_1815["auroc"] >= 0.975
+                m_raw, flat_raw, arch_raw, st_raw = _eval_weights(None)
+                score_raw = (0.70 * m_raw["auroc"] + 0.30 * st_raw) if has_stage_val else m_raw["auroc"]
+                qual_raw = (m_raw["auroc"] >= 0.975) and ((not has_stage_val) or st_raw >= 0.82)
+
+                chosen_w = raw_weights
+                chosen_m, chosen_flat, chosen_arch, chosen_st = m_raw, flat_raw, arch_raw, st_raw
+                chosen_score, chosen_qual, chosen_ema = score_raw, qual_raw, False
+
+                if state["ema_weights"] is not None:
+                    m_ema, flat_ema, arch_ema, st_ema = _eval_weights(state["ema_weights"])
+                    score_ema = (0.70 * m_ema["auroc"] + 0.30 * st_ema) if has_stage_val else m_ema["auroc"]
+                    qual_ema = (m_ema["auroc"] >= 0.975) and ((not has_stage_val) or st_ema >= 0.82)
+                    ema_wins = (qual_ema and not qual_raw) or (qual_ema == qual_raw and score_ema >= score_raw)
+                    if ema_wins:
+                        chosen_w = [w.copy() for w in state["ema_weights"]]
+                        chosen_m, chosen_flat, chosen_arch, chosen_st = m_ema, flat_ema, arch_ema, st_ema
+                        chosen_score, chosen_qual, chosen_ema = score_ema, qual_ema, True
+                    # Restore raw weights before next training epoch
+                    self.model.set_weights(raw_weights)
 
                 dt_ep = time.perf_counter() - state["t_ep"]
                 marker = ""
                 is_better = (
-                    (qualified and not state["best_qualified"])
-                    or (qualified == state["best_qualified"] and score > state["best_score"])
+                    (chosen_qual and not state["best_qualified"])
+                    or (chosen_qual == state["best_qualified"] and chosen_score > state["best_score"])
                 )
                 if is_better:
-                    state["best_score"] = score
-                    state["best_qualified"] = qualified
-                    state["best_weights"] = self.model.get_weights()
+                    state["best_score"] = chosen_score
+                    state["best_qualified"] = chosen_qual
+                    state["best_weights"] = chosen_w
                     state["best_epoch"] = ep
-                    marker = " *BEST*"
+                    state["ema_used"] = chosen_ema
+                    marker = " *BEST(EMA)*" if chosen_ema else " *BEST*"
                 if ep == 1 or ep % 2 == 0 or ep == args.epochs or marker:
                     print(
                         f"Epoch {ep:02d}/{args.epochs} ({dt_ep:4.2f}s) | loss={tr_loss:.4f} | "
-                        f"1815_AUROC={m_1815['auroc']:.4f} (flat={auc_flat:.4f}, arch={auc_arch:.4f}) | "
-                        f"stage_AUROC={auc_stage:.4f} | F1_1815={m_1815['f1']:.4f} | "
-                        f"FPR={m_1815['hover_fpr']*100:.2f}%{marker}",
+                        f"1815_AUROC={chosen_m['auroc']:.4f} (flat={chosen_flat:.4f}, arch={chosen_arch:.4f}) | "
+                        f"stage_AUROC={chosen_st:.4f} | F1_1815={chosen_m['f1']:.4f} | "
+                        f"FPR={chosen_m['hover_fpr']*100:.2f}%{marker}",
                         flush=True,
                     )
 
@@ -1513,11 +1927,11 @@ def main() -> int:
     meta_path = args.models_dir / "bent_contact_shadow_meta.json"
 
     rep_crops = np.concatenate(
-        [train_npz["crops"][:130], stage_train["crops"][:40], val_1815_flat["crops"][:50]],
+        [train_npz["crops"][:130], live_163636["crops"][:40], val_1815_flat["crops"][:50]],
         axis=0,
     )
     rep_phys = np.concatenate(
-        [train_npz["phys"][:130], stage_train["phys"][:40], val_1815_flat["phys"][:50]],
+        [train_npz["phys"][:130], live_163636["phys"][:40], val_1815_flat["phys"][:50]],
         axis=0,
     )
     export_info = export_tflite_models(tf, model, rep_crops, rep_phys, fp32_path, int8_path)
@@ -1651,11 +2065,13 @@ def main() -> int:
         "train_wall_seconds": round(train_elapsed, 2),
         "total_wall_seconds": round(time.perf_counter() - t_start, 2),
         "best_epoch": best_epoch,
+        "ema_used": bool(state["ema_used"]),
         "epochs": args.epochs,
         "dataset_source": str(args.npz_path),
+        "live_train_session_source": str(args.live_train_session_dir),
         "stage_session_source": str(args.stage_session_dir),
-        "train_sessions": list(DEFAULT_TRAIN_SESSIONS) + ["session_20261212_145311_f0_405"],
-        "val_sessions": list(DEFAULT_VAL_SESSIONS) + ["session_20261212_145311_f414_690"],
+        "train_sessions": list(DEFAULT_TRAIN_SESSIONS) + ["session_20261212_163636"],
+        "val_sessions": ["session_20261202_1815", "session_20261212_145311_full_unseen"],
         "train_samples": int(len(train_data["y"])),
         "train_pos": int(train_data["y"].sum()),
         "train_neg": int((train_data["y"] == 0).sum()),
