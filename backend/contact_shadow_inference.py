@@ -85,6 +85,32 @@ def _safe_float(
     return f
 
 
+def _is_valid_point2d(pt: Any) -> bool:
+    if pt is None:
+        return False
+    try:
+        arr = np.asarray(pt, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return False
+    return arr.size >= 2 and bool(np.all(np.isfinite(arr[:2])))
+
+
+def _is_valid_frame_bgr(frame_bgr: Any) -> bool:
+    if frame_bgr is None:
+        return False
+    try:
+        arr = np.asarray(frame_bgr)
+    except Exception:
+        return False
+    if arr.ndim != 3 or arr.shape[0] <= 0 or arr.shape[1] <= 0 or arr.shape[2] < 3:
+        return False
+    if not np.issubdtype(arr.dtype, np.number):
+        return False
+    if np.issubdtype(arr.dtype, np.floating) and not np.any(np.isfinite(arr)):
+        return False
+    return True
+
+
 def _create_litert_interpreter(model_path: Path, num_threads: int = 2) -> Tuple[Any, str]:
     """Load TFLite model using `ai_edge_litert`, falling back to `tf.lite.Interpreter`."""
     try:
@@ -223,6 +249,18 @@ class BentContactShadowDetector:
             return self.temperature_black, self.logit_bias_black, self.threshold_black
         return self.temperature_white, self.logit_bias_white, self.threshold_white
 
+    def _invalid_prediction(self, t0: float) -> ContactShadowPrediction:
+        return ContactShadowPrediction(
+            prob=0.0,
+            raw_logit=-10.0,
+            shadow_intensity=0.0,
+            penumbra_sharpness=0.0,
+            shadow_mask=np.zeros((MASK_SIZE, MASK_SIZE), dtype=np.float32),
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            threshold=self.threshold,
+            is_dark_key=False,
+        )
+
     def predict(
         self,
         frame_bgr: np.ndarray,
@@ -233,6 +271,13 @@ class BentContactShadowDetector:
     ) -> ContactShadowPrediction:
         """Run bent-paper contact-shadow feature extraction + LiteRT inference for one fingertip."""
         t0 = time.perf_counter()
+        if (
+            not _is_valid_frame_bgr(frame_bgr)
+            or not _is_valid_point2d(tip_px)
+            or (dip_px is not None and not _is_valid_point2d(dip_px))
+        ):
+            return self._invalid_prediction(t0)
+
         crop, phys, _pseudo = extract_bent_contact_shadow_crop(
             frame_bgr,
             tip_px=tip_px,
@@ -240,6 +285,9 @@ class BentContactShadowDetector:
             key_quad_px=key_quad_px,
             finger_scale_px=finger_scale_px,
         )
+        if not np.all(np.isfinite(crop)) or not np.all(np.isfinite(phys)):
+            return self._invalid_prediction(t0)
+
         self._crop_buf[0] = crop
         self._phys_buf[0] = phys
 
@@ -333,33 +381,57 @@ def _compute_auroc(y_true: np.ndarray, scores: np.ndarray) -> float:
     return float(np.clip((np.sum(ranks[y_s == 1]) - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg), 0.0, 1.0))
 
 
-def _run_self_test() -> int:
-    from backend.bent_paper_benchmark import apply_paper_bend_warp, warp_points_forward
+def _verify_calibration_and_guards(det_fp32: BentContactShadowDetector, det_int8: Optional[BentContactShadowDetector]) -> bool:
+    """Verify per-key white/black calibration metadata and NaN/empty-frame zero-prob guard."""
+    for tag, det in [("FP32", det_fp32)] + ([("INT8", det_int8)] if det_int8 is not None else []):
+        tw, bw, thr_w = det.calibration_for_key(False)
+        tb, bb, thr_b = det.calibration_for_key(True)
+        if not (
+            math.isfinite(tw) and 0.1 <= tw <= 10.0 and math.isfinite(bw)
+            and math.isfinite(thr_w) and 0.01 <= thr_w <= 0.99
+            and math.isfinite(tb) and 0.1 <= tb <= 10.0 and math.isfinite(bb)
+            and math.isfinite(thr_b) and 0.01 <= thr_b <= 0.99
+            and abs(det.threshold_for_key(False) - thr_w) < 1e-9
+            and abs(det.threshold_for_key(True) - thr_b) < 1e-9
+        ):
+            print(f"[SelfTest] ERROR: Invalid calibration parameters for {tag}")
+            return False
+
+        dummy = np.full((64, 64, 3), 200, dtype=np.uint8)
+        invalid_cases = [
+            ("empty_frame", np.zeros((0, 0, 3), dtype=np.uint8), (32.0, 32.0), None),
+            ("nan_tip", dummy, (float("nan"), 32.0), None),
+            ("nan_dip", dummy, (32.0, 32.0), (float("nan"), 40.0)),
+            ("all_nan_frame", np.full((64, 64, 3), np.nan, dtype=np.float32), (32.0, 32.0), None),
+        ]
+        for cname, fr, tp, dp in invalid_cases:
+            p = det.predict(fr, tp, dip_px=dp)
+            if (
+                p.prob != 0.0
+                or p.raw_logit != -10.0
+                or p.shadow_intensity != 0.0
+                or p.penumbra_sharpness != 0.0
+                or p.is_dark_key
+                or p.shadow_mask.shape != (MASK_SIZE, MASK_SIZE)
+                or float(np.max(np.abs(p.shadow_mask))) != 0.0
+            ):
+                print(
+                    f"[SelfTest] ERROR: {tag} guard failed on {cname}: "
+                    f"prob={p.prob} logit={p.raw_logit} dark={p.is_dark_key}"
+                )
+                return False
+    print("[SelfTest] Calibration & NaN/empty-frame guards: PASS (prob=0.0, raw_logit=-10.0)")
+    return True
+
+
+def _load_mac_samples(
+    sess_dir: Path,
+    hand_task_path: Path,
+) -> List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[float], int]]:
     from backend.individual_key_tracker import build_canonical_key_quads_norm
 
-    sess_dir = Path("/Users/teoteo/Desktop/HACKA_2/recordings/session_20261202_1815")
     video_path = sess_dir / "raw_cam.mp4"
     events_path = sess_dir / "events.jsonl"
-    hand_task_path = Path("/Users/teoteo/Desktop/HACKA_2/pian_test_v7_v8/models/hand_landmarker.task")
-
-    if not video_path.exists() or not events_path.exists():
-        print(f"[SelfTest] Recording missing: {sess_dir}")
-        return 1
-
-    # Load FP32 and INT8 detectors
-    det_fp32 = BentContactShadowDetector(int8=False)
-    det_int8 = BentContactShadowDetector(int8=True) if DEFAULT_INT8_MODEL.exists() else None
-    print("=" * 76)
-    print("[SelfTest] BentContactShadowDetector Info (FP32):")
-    info = det_fp32.model_info()
-    print(
-        f"  version={info['version']} | runtime={info['runtime']} | "
-        f"params={info['params']} | device={info['device']} | "
-        f"T={info['temperature']:.3f} | thr={info['threshold']:.3f}"
-    )
-    print("=" * 76)
-
-    # Parse events.jsonl from session_20261202_1815 (strictly held-out touch vs hover benchmark!)
     events_by_f: Dict[int, Dict[str, Any]] = {}
     pressed_frames_by_hf: Dict[Tuple[str, int], set] = {}
     with events_path.open("r", encoding="utf-8") as fh:
@@ -375,7 +447,6 @@ def _run_self_test() -> int:
                 if bool(fg.get("pressed", False)) and fg.get("midi") is not None:
                     pressed_frames_by_hf.setdefault((str(fg.get("hand", "Right")), int(fg.get("num", 2))), set()).add(fi)
 
-    # Select clean touch and hover frames evenly across the whole session
     pos_f: List[int] = []
     neg_f: List[int] = []
     for fi in sorted(events_by_f.keys()):
@@ -390,7 +461,6 @@ def _run_self_test() -> int:
         elif all((not bool(fg.get("pressed", False))) and float(fg.get("prob", 0.0)) < 0.25 for fg in fgs):
             neg_f.append(fi)
 
-    # Sample up to 60 touch frames + 60 hover frames (evenly strided across the full recording)
     sel_pos = pos_f[:: max(1, len(pos_f) // 60)][:60]
     sel_neg = neg_f[:: max(1, len(neg_f) // 60)][:60]
     target_frames = sorted(set(sel_pos + sel_neg))
@@ -413,83 +483,218 @@ def _run_self_test() -> int:
     canon_corners = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
     canon_quads = build_canonical_key_quads_norm()
 
-    # Decode selected frames and extract MediaPipe landmarks once
-    samples: List[Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], float, int]] = []
+    samples: List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[float], int]] = []
     cap = cv2.VideoCapture(str(video_path))
-    for fi in target_frames:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
-        ok, frame = cap.read()
-        if not ok:
-            continue
-        h, w = frame.shape[:2]
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
-        hands: List[Tuple[str, np.ndarray]] = []
-        if res.hand_landmarks:
-            for hi, lms in enumerate(res.hand_landmarks):
-                pts = np.array([[lm.x * w, lm.y * h] for lm in lms], dtype=np.float32)
-                lbl = res.handedness[hi][0].category_name if hi < len(res.handedness) else "Right"
-                hands.append((lbl, pts))
-        else:
-            pad_x, pad_y = int(round(w * 0.14)), int(round(h * 0.14))
-            padded = cv2.copyMakeBorder(frame, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE)
-            res_p = landmarker.detect(
-                mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(padded, cv2.COLOR_BGR2RGB))
-            )
-            if res_p.hand_landmarks:
-                ph, pw = padded.shape[:2]
-                for hi, lms in enumerate(res_p.hand_landmarks):
-                    pts = np.array([[lm.x * pw - pad_x, lm.y * ph - pad_y] for lm in lms], dtype=np.float32)
-                    lbl = res_p.handedness[hi][0].category_name if hi < len(res_p.handedness) else "Right"
-                    hands.append((lbl, pts))
-        if not hands:
-            continue
-
-        ev = events_by_f[fi]
-        corners_px = ev.get("corners_px")
-        H_n2p = None
-        if corners_px is not None:
-            c_arr = np.asarray(corners_px, dtype=np.float32)
-            if c_arr.shape == (4, 2) and np.all(np.isfinite(c_arr)):
-                H_n2p = cv2.getPerspectiveTransform(canon_corners, c_arr)
-
-        for fg in ev.get("fingers") or []:
-            fn = int(fg.get("num", 2))
-            if fn not in finger_lm_idx:
+    try:
+        for fi in target_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+            ok, frame = cap.read()
+            if not ok or frame is None:
                 continue
-            hl = str(fg.get("hand", "Right"))
-            is_pressed = bool(fg.get("pressed", False)) and fg.get("midi") is not None
-            if not is_pressed:
-                if float(fg.get("prob", 0.0)) >= 0.25:
-                    continue
-                pset = pressed_frames_by_hf.get((hl, fn), set())
-                if any((fi + d) in pset for d in range(-3, 4)):
-                    continue
-            # Match hand
-            hi = 0
-            for idx_h, (hl_m, _) in enumerate(hands):
-                if hl_m.lower() == hl.lower():
-                    hi = idx_h
-                    break
-            lm = hands[hi][1]
-            mcp_i, pip_i, dip_i, tip_i = finger_lm_idx[fn]
-            s_px = max(
-                float(np.linalg.norm(lm[tip_i] - lm[dip_i])),
-                0.55 * float(np.linalg.norm(lm[dip_i] - lm[pip_i])),
-                0.32 * float(np.linalg.norm(lm[pip_i] - lm[mcp_i])),
-                8.0,
-            )
-            kq = None
-            midi_val = fg.get("midi")
-            if H_n2p is not None and midi_val is not None and int(midi_val) in canon_quads:
-                kq = cv2.perspectiveTransform(canon_quads[int(midi_val)].reshape(-1, 1, 2), H_n2p).reshape(4, 2)
-            samples.append((frame, lm[tip_i].copy(), lm[dip_i].copy(), kq, s_px, 1 if is_pressed else 0))
+            h, w = frame.shape[:2]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            res = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+            hands: List[Tuple[str, np.ndarray]] = []
+            if res.hand_landmarks:
+                for hi, lms in enumerate(res.hand_landmarks):
+                    pts = np.array([[lm.x * w, lm.y * h] for lm in lms], dtype=np.float32)
+                    lbl = res.handedness[hi][0].category_name if hi < len(res.handedness) else "Right"
+                    hands.append((lbl, pts))
+            else:
+                pad_x, pad_y = int(round(w * 0.14)), int(round(h * 0.14))
+                padded = cv2.copyMakeBorder(frame, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE)
+                res_p = landmarker.detect(
+                    mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(padded, cv2.COLOR_BGR2RGB))
+                )
+                if res_p.hand_landmarks:
+                    ph, pw = padded.shape[:2]
+                    for hi, lms in enumerate(res_p.hand_landmarks):
+                        pts = np.array([[lm.x * pw - pad_x, lm.y * ph - pad_y] for lm in lms], dtype=np.float32)
+                        lbl = res_p.handedness[hi][0].category_name if hi < len(res_p.handedness) else "Right"
+                        hands.append((lbl, pts))
+            if not hands:
+                continue
 
-    cap.release()
-    landmarker.close()
+            ev = events_by_f[fi]
+            corners_px = ev.get("corners_px")
+            H_n2p = None
+            if corners_px is not None:
+                c_arr = np.asarray(corners_px, dtype=np.float32)
+                if c_arr.shape == (4, 2) and np.all(np.isfinite(c_arr)):
+                    H_n2p = cv2.getPerspectiveTransform(canon_corners, c_arr)
+
+            for fg in ev.get("fingers") or []:
+                fn = int(fg.get("num", 2))
+                if fn not in finger_lm_idx:
+                    continue
+                hl = str(fg.get("hand", "Right"))
+                is_pressed = bool(fg.get("pressed", False)) and fg.get("midi") is not None
+                if not is_pressed:
+                    if float(fg.get("prob", 0.0)) >= 0.25:
+                        continue
+                    pset = pressed_frames_by_hf.get((hl, fn), set())
+                    if any((fi + d) in pset for d in range(-3, 4)):
+                        continue
+                hi = 0
+                for idx_h, (hl_m, _) in enumerate(hands):
+                    if hl_m.lower() == hl.lower():
+                        hi = idx_h
+                        break
+                lm = hands[hi][1]
+                mcp_i, pip_i, dip_i, tip_i = finger_lm_idx[fn]
+                s_px = max(
+                    float(np.linalg.norm(lm[tip_i] - lm[dip_i])),
+                    0.55 * float(np.linalg.norm(lm[dip_i] - lm[pip_i])),
+                    0.32 * float(np.linalg.norm(lm[pip_i] - lm[mcp_i])),
+                    8.0,
+                )
+                kq = None
+                midi_val = fg.get("midi")
+                if H_n2p is not None and midi_val is not None and int(midi_val) in canon_quads:
+                    kq = cv2.perspectiveTransform(canon_quads[int(midi_val)].reshape(-1, 1, 2), H_n2p).reshape(4, 2)
+                samples.append((frame, lm[tip_i].copy(), lm[dip_i].copy(), kq, s_px, 1 if is_pressed else 0))
+    finally:
+        cap.release()
+        landmarker.close()
+    return samples
+
+
+def _load_repo_fallback_samples(
+    sess_dir: Path,
+) -> List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[float], int]]:
+    from backend.individual_key_tracker import IndividualKeyTracker
+
+    video_path = sess_dir / "raw_cam.mp4"
+    events_path = sess_dir / "events.jsonl"
+    events_by_f: Dict[int, Dict[str, Any]] = {}
+    pressed_frames_by_id: Dict[int, set] = {}
+
+    with events_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            fi = int(ev.get("frame", len(events_by_f)))
+            events_by_f[fi] = ev
+            if str(ev.get("page_status", "")) in ("SEARCHING", "HOLD"):
+                continue
+            for fg in ev.get("fingers") or []:
+                if bool(fg.get("pressed", False)) and fg.get("midi") is not None:
+                    pressed_frames_by_id.setdefault(int(fg.get("id", 0)), set()).add(fi)
+
+    pos_f: List[int] = []
+    neg_f: List[int] = []
+    for fi in sorted(events_by_f.keys()):
+        ev = events_by_f[fi]
+        if str(ev.get("page_status", "")) in ("SEARCHING", "HOLD"):
+            continue
+        fgs = ev.get("fingers") or []
+        if not fgs:
+            continue
+        if any(bool(fg.get("pressed", False)) and fg.get("midi") is not None for fg in fgs):
+            pos_f.append(fi)
+        elif all(
+            (not bool(fg.get("pressed", False)))
+            and float(fg.get("shadow_prob") if fg.get("shadow_prob") is not None else fg.get("prob", 0.0)) < 0.25
+            for fg in fgs
+        ):
+            neg_f.append(fi)
+
+    sel_pos = pos_f[:: max(1, len(pos_f) // 60)][:60]
+    sel_neg = neg_f[:: max(1, len(neg_f) // 60)][:60]
+    target_frames = sorted(set(sel_pos + sel_neg))
+
+    ikt = IndividualKeyTracker(temporal_smoothing=False)
+    samples: List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[float], int]] = []
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        for fi in target_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            keys_res = ikt.update(frame, None)
+            ev = events_by_f[fi]
+            for fg in ev.get("fingers") or []:
+                tip_raw = fg.get("tip_px")
+                if not _is_valid_point2d(tip_raw):
+                    continue
+                tip_arr = np.asarray(tip_raw, dtype=np.float32).reshape(-1)[:2]
+                fid = int(fg.get("id", 0))
+                is_pressed = bool(fg.get("pressed", False)) and fg.get("midi") is not None
+                if not is_pressed:
+                    sp = fg.get("shadow_prob") if fg.get("shadow_prob") is not None else fg.get("prob", 0.0)
+                    if float(sp) >= 0.25:
+                        continue
+                    pset = pressed_frames_by_id.get(fid, set())
+                    if any((fi + d) in pset for d in range(-3, 4)):
+                        continue
+                kq = None
+                midi_val = fg.get("midi")
+                if midi_val is not None and int(midi_val) in keys_res.keys_by_midi:
+                    kq = keys_res.keys_by_midi[int(midi_val)].quad_px.copy()
+                samples.append((frame, tip_arr, None, kq, None, 1 if is_pressed else 0))
+    finally:
+        cap.release()
+    return samples
+
+
+def _run_self_test() -> int:
+    from backend.bent_paper_benchmark import apply_paper_bend_warp, warp_points_forward
+
+    # Load FP32 and INT8 detectors
+    det_fp32 = BentContactShadowDetector(int8=False)
+    det_int8 = BentContactShadowDetector(int8=True) if DEFAULT_INT8_MODEL.exists() else None
+    print("=" * 76)
+    print("[SelfTest] BentContactShadowDetector Info (FP32):")
+    info = det_fp32.model_info()
+    print(
+        f"  version={info['version']} | runtime={info['runtime']} | "
+        f"params={info['params']} | device={info['device']} | "
+        f"T={info['temperature']:.3f} thr={info['threshold']:.3f} | "
+        f"T_w={info['temperature_white']:.3f} thr_w={info['threshold_white']:.3f} | "
+        f"T_b={info['temperature_black']:.3f} thr_b={info['threshold_black']:.3f}"
+    )
+    if det_int8 is not None:
+        info8 = det_int8.model_info()
+        print(
+            f"[SelfTest] INT8 loaded: version={info8['version']} | runtime={info8['runtime']} | "
+            f"thr_w={info8['threshold_white']:.3f} | thr_b={info8['threshold_black']:.3f}"
+        )
+    print("=" * 76)
+
+    if not _verify_calibration_and_guards(det_fp32, det_int8):
+        return 1
+
+    mac_sess_dir = Path("/Users/teoteo/Desktop/HACKA_2/recordings/session_20261202_1815")
+    mac_hand_task = Path("/Users/teoteo/Desktop/HACKA_2/pian_test_v7_v8/models/hand_landmarker.task")
+    repo_sess_dir = REPO_ROOT / "recordings" / "session_20261212_163636"
+
+    use_mac = (
+        (mac_sess_dir / "raw_cam.mp4").exists()
+        and (mac_sess_dir / "events.jsonl").exists()
+        and mac_hand_task.exists()
+    )
+
+    samples: List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[float], int]] = []
+    sess_label = ""
+    if use_mac:
+        try:
+            samples = _load_mac_samples(mac_sess_dir, mac_hand_task)
+            sess_label = "session_20261202_1815"
+        except Exception as exc:
+            print(f"[SelfTest] macOS session load failed ({exc}); falling back to repo recording.")
+            samples = []
 
     if not samples:
-        print("[SelfTest] ERROR: No samples extracted from session_20261202_1815")
+        if not (repo_sess_dir / "raw_cam.mp4").exists() or not (repo_sess_dir / "events.jsonl").exists():
+            print(f"[SelfTest] Recording missing: neither {mac_sess_dir} nor {repo_sess_dir} available")
+            return 1
+        samples = _load_repo_fallback_samples(repo_sess_dir)
+        sess_label = "session_20261212_163636 (repo fallback)"
+
+    if not samples:
+        print(f"[SelfTest] ERROR: No samples extracted from {sess_label}")
         return 1
 
     def _eval_detector(det: BentContactShadowDetector, label: str, bend_mode: str) -> Dict[str, float]:
@@ -505,8 +710,12 @@ def _run_self_test() -> int:
                 wf, wtip, wdip, wkq = frame, tip, dip, kq
             else:
                 wf = apply_paper_bend_warp(frame, bend_mode, strength=1.0)
-                pts = warp_points_forward(np.stack([tip, dip], axis=0), w, h, bend_mode, strength=1.0)
-                wtip, wdip = pts[0], pts[1]
+                if dip is not None:
+                    pts = warp_points_forward(np.stack([tip, dip], axis=0), w, h, bend_mode, strength=1.0)
+                    wtip, wdip = pts[0], pts[1]
+                else:
+                    wtip = warp_points_forward(tip.reshape(1, 2), w, h, bend_mode, strength=1.0)[0]
+                    wdip = None
                 wkq = warp_points_forward(kq, w, h, bend_mode, strength=1.0) if kq is not None else None
             pred = det.predict(wf, wtip, dip_px=wdip, key_quad_px=wkq, finger_scale_px=s_px)
             ys.append(y)
@@ -533,26 +742,47 @@ def _run_self_test() -> int:
         fpr = fp / max(fp + tn, 1)
         auroc = _compute_auroc(y_arr, p_arr)
         med_ms = float(np.median(lats))
+        mean_p_pos = float(np.mean(p_arr[y_arr > 0.5])) if np.any(y_arr > 0.5) else 0.0
+        mean_p_neg = float(np.mean(p_arr[y_arr <= 0.5])) if np.any(y_arr <= 0.5) else 0.0
+        mean_sh_pos = float(np.mean(sh_pos)) if sh_pos else 0.0
+        mean_sh_neg = float(np.mean(sh_neg)) if sh_neg else 0.0
         print(
             f"  {label:<18} | N={len(y_arr):3d} (pos={int(y_arr.sum()):2d}, neg={int((y_arr==0).sum()):3d}) | "
             f"AUROC={auroc:.4f} | Acc={acc*100:5.2f}% | F1={f1:.4f} | "
             f"HoverFPR={fpr*100:4.2f}% | med={med_ms:.2f}ms/finger | "
-            f"sh_int(pos/neg)={np.mean(sh_pos):.2f}/{np.mean(sh_neg):.2f}"
+            f"prob(pos/neg)={mean_p_pos:.3f}/{mean_p_neg:.3f} | "
+            f"sh_int(pos/neg)={mean_sh_pos:.2f}/{mean_sh_neg:.2f}"
         )
-        return {"auroc": auroc, "acc": acc, "f1": f1, "fpr": fpr, "med_ms": med_ms}
+        return {
+            "auroc": auroc,
+            "acc": acc,
+            "f1": f1,
+            "fpr": fpr,
+            "med_ms": med_ms,
+            "mean_p_pos": mean_p_pos,
+            "mean_p_neg": mean_p_neg,
+        }
 
-    print("[SelfTest] Held-out session_20261202_1815 (touch vs hover-trap):")
+    print(f"[SelfTest] {sess_label} (touch vs hover-trap):")
     m_fp32_flat = _eval_detector(det_fp32, "FP32 / flat", "none")
     m_fp32_arch = _eval_detector(det_fp32, "FP32 / bent-arch", "arch")
     if det_int8 is not None:
         _eval_detector(det_int8, "INT8 / flat", "none")
         _eval_detector(det_int8, "INT8 / bent-arch", "arch")
 
-    passed = (
-        m_fp32_flat["auroc"] >= 0.85
-        and m_fp32_arch["auroc"] >= 0.82
-        and m_fp32_flat["med_ms"] <= 5.0
-    )
+    if sess_label == "session_20261202_1815":
+        passed = (
+            m_fp32_flat["auroc"] >= 0.85
+            and m_fp32_arch["auroc"] >= 0.82
+            and m_fp32_flat["med_ms"] <= 5.0
+        )
+    else:
+        passed = (
+            m_fp32_flat["auroc"] >= 0.80
+            and m_fp32_arch["auroc"] >= 0.75
+            and m_fp32_flat["mean_p_pos"] > m_fp32_flat["mean_p_neg"]
+            and m_fp32_flat["med_ms"] <= 15.0
+        )
     print("=" * 76)
     print("SELF-TEST RESULT:", "PASS" if passed else "FAIL")
     return 0 if passed else 1

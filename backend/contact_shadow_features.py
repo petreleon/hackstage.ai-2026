@@ -175,7 +175,12 @@ _CANON_CORE_MASK: np.ndarray = (_R_TIP_64 <= 0.65) & (_V_64 <= 0.15)
 # Internal Helpers
 # ---------------------------------------------------------------------------
 def _as_pt2(pt: Point2D) -> np.ndarray:
-    arr = np.asarray(pt, dtype=np.float64).reshape(-1)
+    if pt is None:
+        return np.empty(0, dtype=np.float64)
+    try:
+        arr = np.asarray(pt, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return np.empty(0, dtype=np.float64)
     return arr[:2]
 
 
@@ -183,7 +188,10 @@ def _parse_quad4(key_quad_px: Optional[np.ndarray]) -> Optional[np.ndarray]:
     """Validate and return `(4, 2)` float64 quad if finite, else None."""
     if key_quad_px is None:
         return None
-    q_arr = np.asarray(key_quad_px, dtype=np.float64)
+    try:
+        q_arr = np.asarray(key_quad_px, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
     if q_arr.ndim == 2 and q_arr.shape[0] >= 4 and q_arr.shape[1] >= 2:
         q = q_arr[:4, :2]
     elif q_arr.ndim == 1 and q_arr.size >= 8 and q_arr.size % 2 == 0:
@@ -243,7 +251,12 @@ def _resolve_basis_and_scale(
     if d_up is None:
         d_up = key_axis if key_axis is not None else np.array([0.0, -1.0], dtype=np.float64)
 
-    fs_val = float(finger_scale_px) if finger_scale_px is not None else float("nan")
+    fs_val = float("nan")
+    if finger_scale_px is not None and not isinstance(finger_scale_px, bool):
+        try:
+            fs_val = float(finger_scale_px)
+        except (TypeError, ValueError):
+            fs_val = float("nan")
     if math.isfinite(fs_val):
         s_px = max(fs_val, MIN_FINGER_SCALE_PX)
     elif d_tip_dip > 1e-3:
@@ -566,13 +579,18 @@ def extract_bent_contact_shadow_crop(
           - `phys_6_f32`: `(6,)` float32
           - `pseudo_shadow_mask_16x16_f32`: `(16, 16, 1)` float32 in `[0, 1]`
     """
-    arr_bgr = np.asarray(frame_bgr)
-    p_tip_raw = np.asarray(tip_px, dtype=np.float64).reshape(-1)
+    try:
+        arr_bgr = np.asarray(frame_bgr)
+    except Exception:
+        arr_bgr = np.empty(0, dtype=np.uint8)
+    p_tip_raw = _as_pt2(tip_px)
     if (
         arr_bgr.ndim != 3
         or arr_bgr.shape[0] <= 0
         or arr_bgr.shape[1] <= 0
         or arr_bgr.shape[2] < 3
+        or not np.issubdtype(arr_bgr.dtype, np.number)
+        or (np.issubdtype(arr_bgr.dtype, np.floating) and not np.any(np.isfinite(arr_bgr)))
         or p_tip_raw.size < 2
         or not np.all(np.isfinite(p_tip_raw[:2]))
     ):

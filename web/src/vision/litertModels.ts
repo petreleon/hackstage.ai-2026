@@ -202,11 +202,13 @@ export class SheetFingerNetV72Browser {
 
     this.uMin = meta.u_min ?? -0.15;
     const uMax = meta.u_max ?? 1.15;
-    this.uSpan = uMax - this.uMin;
+    const rawUSpan = uMax - this.uMin;
+    this.uSpan = Number.isFinite(rawUSpan) && rawUSpan > 1e-6 ? rawUSpan : 1.3;
 
     this.vMin = meta.v_min ?? -0.22;
     const vMax = meta.v_max ?? 1.22;
-    this.vSpan = vMax - this.vMin;
+    const rawVSpan = vMax - this.vMin;
+    this.vSpan = Number.isFinite(rawVSpan) && rawVSpan > 1e-6 ? rawVSpan : 1.44;
 
     this.soft3x3Decode = meta.soft_3x3_decode ?? true;
     this.scoreThreshold = meta.calibrated_threshold ?? 0.5;
@@ -671,7 +673,21 @@ export class BentContactShadowBrowser {
     keyQuadPx?: ReadonlyArray<[number, number]> | null,
     fingerScalePx?: number | null,
   ): Promise<ShadowPrediction> {
-    if (this.disposed) {
+    const invalidTip =
+      !tipPx || !Number.isFinite(tipPx.x) || !Number.isFinite(tipPx.y);
+    const invalidDip =
+      dipPx !== undefined &&
+      dipPx !== null &&
+      (!Number.isFinite(dipPx.x) || !Number.isFinite(dipPx.y));
+    const invalidFrame =
+      !rgba ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0 ||
+      rgba.length < width * height * 4;
+
+    if (this.disposed || invalidFrame || invalidTip || invalidDip) {
       return {
         prob: 0,
         rawLogit: -10,
@@ -695,6 +711,33 @@ export class BentContactShadowBrowser {
       this.cropBuf,
       this.physBuf,
     );
+
+    let allFinite = true;
+    for (let i = 0; i < crop.length; i++) {
+      if (!Number.isFinite(crop[i])) {
+        allFinite = false;
+        break;
+      }
+    }
+    if (allFinite) {
+      for (let i = 0; i < phys.length; i++) {
+        if (!Number.isFinite(phys[i])) {
+          allFinite = false;
+          break;
+        }
+      }
+    }
+    if (!allFinite) {
+      return {
+        prob: 0,
+        rawLogit: -10,
+        shadowIntensity: 0,
+        penumbraSharpness: 0,
+        threshold: this.threshold,
+        isDarkKey: false,
+        latencyMs: performance.now() - t0,
+      };
+    }
 
     const isDarkKey = Number.isFinite(phys[5]) && phys[5] >= this.darkKeyPhysThreshold;
     const temp = isDarkKey ? this.temperatureBlack : this.temperatureWhite;

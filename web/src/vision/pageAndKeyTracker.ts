@@ -975,6 +975,27 @@ export class ClientPageTracker {
   }
 
   public update(rgba: Uint8ClampedArray, width: number, height: number): ClientPageResult {
+    if (
+      !rgba ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0 ||
+      rgba.length < width * height * 4
+    ) {
+      this.prevCornersFull = null;
+      this.prevHNormToCam = null;
+      this.prevHCamToNorm = null;
+      return {
+        status: 'SEARCHING',
+        hasHomography: false,
+        visibleCount: 0,
+        cornersPx: null,
+        H_normToCam: null,
+        H_camToNorm: null,
+      };
+    }
+
     if (this.lastW !== width || this.lastH !== height) {
       this.reset();
       this.lastW = width;
@@ -2381,10 +2402,46 @@ export class ClientIndividualKeyTracker {
       }
     }
 
+    // Suppress isolated 1-station horizontal divider spikes in botPts[j].x - topPts[j].x
+    const leanLim = 3.8;
+    const leanX = new Array<number>(nSt);
+    const leanClean = new Array<number>(nSt);
+    for (let j = 0; j < nSt; j++) {
+      leanX[j] = botPts[j].x - topPts[j].x;
+      leanClean[j] = leanX[j];
+    }
+    for (let j = 1; j < nSt - 1; j++) {
+      const leanRef = 0.5 * (leanX[j - 1] + leanX[j + 1]);
+      const errLx = leanX[j] - leanRef;
+      if (Math.abs(errLx) > leanLim) {
+        const sgn = errLx >= 0 ? 1 : -1;
+        leanClean[j] = leanRef + sgn * (leanLim + 0.2 * (Math.abs(errLx) - leanLim));
+      }
+    }
+    for (let j = 1; j < nSt - 1; j++) {
+      botPts[j].x = topPts[j].x + leanClean[j];
+    }
+
     // 2-pass crease-preserving tangent-extrapolated Huber rail spike filter
     const smoothRailY = (pts: Pt2[], delta: number): void => {
       for (let pass = 0; pass < 2; pass++) {
         const prevY = pts.map((p) => p.y);
+        // Clamp outer endpoints (j=0 and j=15) first so corner spikes cannot pull j=1 or j=14
+        const y0Ext = 2 * prevY[1] - prevY[2];
+        const e0 = prevY[0] - y0Ext;
+        if (Math.abs(e0) > delta * 1.15) {
+          const clamped0 = y0Ext + Math.sign(e0) * (delta * 1.15 + 0.2 * (Math.abs(e0) - delta * 1.15));
+          pts[0].y = clamped0;
+          prevY[0] = clamped0;
+        }
+        const y15Ext = 2 * prevY[nSt - 2] - prevY[nSt - 3];
+        const e15 = prevY[nSt - 1] - y15Ext;
+        if (Math.abs(e15) > delta * 1.15) {
+          const clamped15 =
+            y15Ext + Math.sign(e15) * (delta * 1.15 + 0.2 * (Math.abs(e15) - delta * 1.15));
+          pts[nSt - 1].y = clamped15;
+          prevY[nSt - 1] = clamped15;
+        }
         for (let j = 1; j < nSt - 1; j++) {
           let yRef = 0.5 * (prevY[j - 1] + prevY[j + 1]);
           if (j >= 2 && j <= nSt - 3) {
@@ -2398,17 +2455,6 @@ export class ClientIndividualKeyTracker {
             const sgn = err >= 0 ? 1 : -1;
             pts[j].y = yRef + sgn * (lim + 0.18 * (Math.abs(err) - lim));
           }
-        }
-        const y0Ext = 2 * pts[1].y - pts[2].y;
-        const e0 = pts[0].y - y0Ext;
-        if (Math.abs(e0) > delta * 1.15) {
-          pts[0].y = y0Ext + Math.sign(e0) * (delta * 1.15 + 0.2 * (Math.abs(e0) - delta * 1.15));
-        }
-        const y15Ext = 2 * pts[nSt - 2].y - pts[nSt - 3].y;
-        const e15 = pts[nSt - 1].y - y15Ext;
-        if (Math.abs(e15) > delta * 1.15) {
-          pts[nSt - 1].y =
-            y15Ext + Math.sign(e15) * (delta * 1.15 + 0.2 * (Math.abs(e15) - delta * 1.15));
         }
       }
     };
@@ -2842,6 +2888,17 @@ export class ClientIndividualKeyTracker {
     H_normToCam: Mat3 | null,
   ): ClientKeysResult {
     const t0 = performance.now();
+    if (
+      !rgba ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0 ||
+      rgba.length < width * height * 4
+    ) {
+      return this.buildHeldOrNoneResult(t0);
+    }
+
     if (this.lastW !== width || this.lastH !== height) {
       this.reset();
       this.lastW = width;
@@ -2849,7 +2906,8 @@ export class ClientIndividualKeyTracker {
     }
 
     let sourceMode: 'homography_refined' | 'contour_fallback' = 'homography_refined';
-    let H_use = H_normToCam;
+    let H_use: Mat3 | null =
+      H_normToCam && H_normToCam.length === 9 && invert3x3(H_normToCam) ? H_normToCam : null;
     if (!H_use) {
       const H_fb = this.estimateFallbackHomography(rgba, width, height);
       if (!H_fb) return this.buildHeldOrNoneResult(t0);
@@ -3072,9 +3130,11 @@ export class ClientIndividualKeyTracker {
 
     if (sourceMode === 'contour_fallback') {
       let maxDev = 0;
+      let hasAnyQuad = false;
       for (let m = 53; m <= 77; m++) {
         const q = rawQuadsPx.get(m);
         if (!q) continue;
+        hasAnyQuad = true;
         if (!isStrictlyConvexQuad(q, 20)) return this.buildHeldOrNoneResult(t0);
         for (let i = 0; i < 4; i++) {
           if (
@@ -3089,7 +3149,7 @@ export class ClientIndividualKeyTracker {
         const d = quadRmsError(q, priorQuadsPx.get(m)!);
         if (d > maxDev) maxDev = d;
       }
-      if (maxDev > 45.0) return this.buildHeldOrNoneResult(t0);
+      if (!hasAnyQuad || maxDev > 45.0) return this.buildHeldOrNoneResult(t0);
     }
 
     // 5. Stage 3: IDW Occlusion Recovery + Fast Temporal Smoothing (deadzone=0.40, alpha=0.58..0.95, snap>45)
@@ -3379,6 +3439,7 @@ export class ClientIndividualKeyTracker {
     const blackKeys: Array<{ k: TrackedKeyPolygon; q: Quad4 }> = [];
     const whiteKeys: Array<{ k: TrackedKeyPolygon; q: Quad4 }> = [];
     for (const k of res.keys) {
+      if (k.quadNorm.length < 4) continue;
       const q = toQuadPx(k);
       if (k.isBlack) blackKeys.push({ k, q });
       else whiteKeys.push({ k, q });

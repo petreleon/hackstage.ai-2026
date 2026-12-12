@@ -80,6 +80,7 @@ function quadToPointsAttr(quadNorm: Array<[number, number]>): string {
 }
 
 function quadWidthViewBox(quadNorm: Array<[number, number]>): number {
+  if (quadNorm.length < 4) return 0;
   const [tl, tr, br, bl] = quadNorm;
   const topW = Math.hypot((tr[0] - tl[0]) * 1000, (tr[1] - tl[1]) * 1000);
   const botW = Math.hypot((br[0] - bl[0]) * 1000, (br[1] - bl[1]) * 1000);
@@ -87,6 +88,7 @@ function quadWidthViewBox(quadNorm: Array<[number, number]>): number {
 }
 
 function quadLabelPoint(key: TrackedKeyPolygon): [number, number] {
+  if (key.quadNorm.length < 4) return [0, 0];
   const [tl, tr, br, bl] = key.quadNorm;
   const topMidX = (tl[0] + tr[0]) * 0.5;
   const topMidY = (tl[1] + tr[1]) * 0.5;
@@ -232,138 +234,141 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
       ? status.lastRecordingDir
       : null;
 
-  const currentAspect = hasLiveVideoFeed ? streamAspect : 16 / 9;
+  const currentAspect = hasLiveVideoFeed && Number.isFinite(streamAspect) && streamAspect > 0.1
+    ? streamAspect
+    : 16 / 9;
   const viewportAspectStyle: React.CSSProperties = {
     aspectRatio: `${currentAspect}`,
   };
 
-  // Keep the browser <video> element mounted invisibly when HUD is collapsed so Browser AI keeps running seamlessly
-  if (!open) {
-    return (
-      <video
-        ref={browserVideoRef}
-        muted
-        playsInline
-        autoPlay
-        className="pointer-events-none fixed -left-[9999px] top-0 h-px w-px opacity-0"
-      />
-    );
-  }
-
+  // Keep the exact same <video> element mounted at a stable tree position when HUD collapses so Browser AI stays alive
   return (
     <section
-      className={`pointer-events-auto absolute right-2 top-2 z-30 flex max-h-[calc(100%-16px)] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0a101f]/94 shadow-[0_18px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl transition-[width] duration-200 sm:right-3 sm:top-3 sm:max-h-[calc(100%-24px)] ${
-        expanded ? 'w-[min(520px,calc(100vw-1rem))]' : 'w-[252px] sm:w-[320px]'
-      }`}
+      aria-hidden={!open}
+      className={
+        open
+          ? `pointer-events-auto absolute right-2 top-2 z-30 flex max-h-[calc(100%-16px)] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0a101f]/94 shadow-[0_18px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl transition-[width] duration-200 sm:right-3 sm:top-3 sm:max-h-[calc(100%-24px)] ${
+              expanded ? 'w-[min(520px,calc(100vw-1rem))]' : 'w-[252px] sm:w-[320px]'
+            }`
+          : 'pointer-events-none fixed -left-[9999px] top-0 h-px w-px overflow-hidden opacity-0'
+      }
       aria-label="Paper Piano A4 Vision HUD"
     >
-      {/* Slim Header */}
-      <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-emerald-500/15 ring-1 ring-emerald-400/35">
-            <Cpu className="h-3 w-3 text-emerald-300" />
+      {open && (
+        <>
+          {/* Slim Header */}
+          <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-emerald-500/15 ring-1 ring-emerald-400/35">
+                <Cpu className="h-3 w-3 text-emerald-300" />
+              </div>
+              <span className="truncate text-xs font-semibold tracking-tight text-white">
+                Paper Piano A4
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setExpanded((v) => !v)}
+                className="flex h-6 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/10 hover:text-white"
+                title={expanded ? 'Compact HUD (320px)' : 'Expand Inspector (520px)'}
+                aria-label={expanded ? 'Compact HUD' : 'Expand HUD'}
+              >
+                {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex h-6 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/10 hover:text-white"
+                aria-label="Collapse Paper Piano HUD"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
-          <span className="truncate text-xs font-semibold tracking-tight text-white">
-            Paper Piano A4
-          </span>
-        </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="flex h-6 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/10 hover:text-white"
-            title={expanded ? 'Compact HUD (320px)' : 'Expand Inspector (520px)'}
-            aria-label={expanded ? 'Compact HUD' : 'Expand HUD'}
-          >
-            {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-6 w-6 items-center justify-center rounded-lg text-slate-400 transition hover:bg-white/10 hover:text-white"
-            aria-label="Collapse Paper Piano HUD"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
+          {/* Clean Single-Row / Wrapping Status Strip */}
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-white/8 bg-white/[0.02] px-3 py-1.5 font-mono text-[9.5px]">
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-bold tracking-wider ring-1 ${stateBadgeStyle(
+                status.state
+              )}`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  status.state === 'LOCKED'
+                    ? 'bg-emerald-400'
+                    : status.state === 'HOLD'
+                      ? 'bg-amber-400'
+                      : status.state === 'SEARCHING'
+                        ? 'bg-sky-400 animate-pulse'
+                        : 'bg-slate-400'
+                }`}
+              />
+              {status.simulated && !isBrowserActive ? (
+                'DEMO SIM'
+              ) : (
+                status.state
+              )}
+            </span>
 
-      {/* Clean Single-Row / Wrapping Status Strip */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-white/8 bg-white/[0.02] px-3 py-1.5 font-mono text-[9.5px]">
-        <span
-          className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-bold tracking-wider ring-1 ${stateBadgeStyle(
-            status.state
-          )}`}
-        >
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              status.state === 'LOCKED'
-                ? 'bg-emerald-400'
-                : status.state === 'HOLD'
-                  ? 'bg-amber-400'
-                  : status.state === 'SEARCHING'
-                    ? 'bg-sky-400 animate-pulse'
-                    : 'bg-slate-400'
-            }`}
-          />
-          {status.simulated && !isBrowserActive ? (
-            'DEMO SIM'
-          ) : (
-            status.state
-          )}
-        </span>
+            <span
+              className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ${
+                keysLocked >= totalKeys && totalKeys > 0
+                  ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
+                  : keysLocked > 0
+                    ? 'bg-amber-500/15 text-amber-200 ring-amber-400/35'
+                    : 'bg-white/[0.05] text-slate-400 ring-white/10'
+              }`}
+              title="Individually locked piano keys"
+            >
+              {keysLocked}/{totalKeys}
+            </span>
 
-        <span
-          className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ${
-            keysLocked >= totalKeys && totalKeys > 0
-              ? 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
-              : keysLocked > 0
-                ? 'bg-amber-500/15 text-amber-200 ring-amber-400/35'
-                : 'bg-white/[0.05] text-slate-400 ring-white/10'
-          }`}
-          title="Individually locked piano keys"
-        >
-          {keysLocked}/{totalKeys}
-        </span>
+            <span
+              className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ${
+                isBent
+                  ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
+                  : 'bg-emerald-500/12 text-emerald-300 ring-emerald-400/30'
+              }`}
+              title={
+                isBent
+                  ? `Bent paper detected (RMS ${(status.bendRmsPx ?? 0).toFixed(1)}px, Max ${bendMaxPx.toFixed(1)}px)`
+                  : 'Flat planar sheet'
+              }
+            >
+              {isBent ? `BENT ${bendMaxPx.toFixed(1)}px` : 'FLAT'}
+            </span>
 
-        <span
-          className={`rounded-md px-1.5 py-0.5 font-semibold ring-1 ${
-            isBent
-              ? 'bg-amber-500/20 text-amber-300 ring-amber-400/45'
-              : 'bg-emerald-500/12 text-emerald-300 ring-emerald-400/30'
-          }`}
-          title={
-            isBent
-              ? `Bent paper detected (RMS ${(status.bendRmsPx ?? 0).toFixed(1)}px, Max ${bendMaxPx.toFixed(1)}px)`
-              : 'Flat planar sheet'
-          }
-        >
-          {isBent ? `BENT ${bendMaxPx.toFixed(1)}px` : 'FLAT'}
-        </span>
+            {status.shadowModelLoaded && (
+              <span
+                className="inline-flex items-center gap-1 rounded-md bg-violet-500/20 px-1.5 py-0.5 font-semibold text-violet-200 ring-1 ring-violet-400/45"
+                title={`${status.shadowModel || 'BentContactShadowNet'} · ${(status.shadowLatencyMs ?? 0).toFixed(2)} ms/finger`}
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
+                ShadowNet
+              </span>
+            )}
 
-        {status.shadowModelLoaded && (
-          <span
-            className="inline-flex items-center gap-1 rounded-md bg-violet-500/20 px-1.5 py-0.5 font-semibold text-violet-200 ring-1 ring-violet-400/45"
-            title={`${status.shadowModel || 'BentContactShadowNet'} · ${(status.shadowLatencyMs ?? 0).toFixed(2)} ms/finger`}
-          >
-            <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
-            ShadowNet
-          </span>
-        )}
-
-        <span className="ml-auto rounded-md bg-white/[0.05] px-1.5 py-0.5 text-slate-300 ring-1 ring-white/10">
-          {status.fps} FPS
-        </span>
-      </div>
+            <span className="ml-auto rounded-md bg-white/[0.05] px-1.5 py-0.5 text-slate-300 ring-1 ring-white/10">
+              {status.fps} FPS
+            </span>
+          </div>
+        </>
+      )}
 
       {/* Scrollable Inner Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className={open ? 'min-h-0 flex-1 overflow-y-auto' : ''}>
         {/* Live 16:9 Video / Browser AI / Simulator Viewport + Exact 1:1 25-Key Polygon Overlay */}
-        <div className="p-2">
+        <div className={open ? 'p-2' : ''}>
           <div
-            style={viewportAspectStyle}
-            className="relative w-full overflow-hidden rounded-xl border border-white/12 bg-[#060a14]"
+            style={open ? viewportAspectStyle : undefined}
+            className={
+              open
+                ? 'relative w-full overflow-hidden rounded-xl border border-white/12 bg-[#060a14]'
+                : 'relative h-px w-px overflow-hidden'
+            }
           >
             {/* Layer 1A: Browser AI Live <video> (always mounted so ref is instant; visible when in Browser AI mode) */}
             <video
@@ -379,9 +384,12 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 }
               }}
               className={`absolute inset-0 h-full w-full object-fill ${
-                isBrowserActive ? 'opacity-100' : 'pointer-events-none opacity-0'
+                open && isBrowserActive ? 'opacity-100' : 'pointer-events-none opacity-0'
               } ${status.darkModeBoost ? 'brightness-135 contrast-115' : ''}`}
             />
+
+            {open && (
+              <>
 
             {/* Layer 1B: Optional Python WS MJPEG stream */}
             {hasLiveMjpeg && status.videoUrl ? (
@@ -662,20 +670,21 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               {/* Live / Simulated Fingertip Contact Dots + Contact-Shadow Ring/Intensity Meter */}
               {status.activeFingers.map((finger) => {
                 const fx =
-                  typeof finger.xNorm === 'number'
+                  typeof finger.xNorm === 'number' && Number.isFinite(finger.xNorm)
                     ? finger.xNorm * 1000
                     : ((16 + finger.u * A4_CANVAS_W_MM) / 297) * 1000;
                 const fy =
-                  typeof finger.yNorm === 'number'
+                  typeof finger.yNorm === 'number' && Number.isFinite(finger.yNorm)
                     ? finger.yNorm * 1000
                     : ((16 + finger.v * A4_CANVAS_H_MM) / 210) * 1000;
+                if (!Number.isFinite(fx) || !Number.isFinite(fy)) return null;
 
                 const shadowProb =
-                  typeof finger.shadowProb === 'number'
+                  typeof finger.shadowProb === 'number' && Number.isFinite(finger.shadowProb)
                     ? Math.max(0, Math.min(1, finger.shadowProb))
                     : null;
                 const shadowIntensity =
-                  typeof finger.shadowIntensity === 'number'
+                  typeof finger.shadowIntensity === 'number' && Number.isFinite(finger.shadowIntensity)
                     ? Math.max(0, Math.min(1, finger.shadowIntensity))
                     : shadowProb;
 
@@ -803,16 +812,18 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                 <span>REC {formatRecDuration(recDurationSec)}</span>
               </div>
             )}
+              </>
+            )}
           </div>
 
-          {status.browserError && (
+          {open && status.browserError && (
             <div className="mt-1.5 rounded-lg bg-amber-500/12 px-2.5 py-1 text-[10px] text-amber-200 ring-1 ring-amber-400/25">
               {status.browserError}
             </div>
           )}
 
           {/* Compact 1-line confirmation bar when a recording completes */}
-          {savedDir && (
+          {open && savedDir && (
             <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-emerald-500/14 px-2.5 py-1 text-[10px] text-emerald-200 ring-1 ring-emerald-400/30">
               <span className="flex min-w-0 items-center gap-1.5">
                 <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
@@ -832,6 +843,8 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
           )}
         </div>
 
+        {open && (
+          <>
         {/* ONE Compact Bottom Action Bar: Browser AI / Rec + Stop / Controls */}
         <div className="flex items-center justify-between gap-1 border-t border-white/10 bg-[#080d19]/92 px-2 py-1.5 sm:gap-1.5 sm:px-2.5 sm:py-2">
           <div className="flex min-w-0 items-center gap-1 sm:gap-1.5">
@@ -1113,6 +1126,8 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               </form>
             </div>
           </div>
+        )}
+          </>
         )}
       </div>
     </section>

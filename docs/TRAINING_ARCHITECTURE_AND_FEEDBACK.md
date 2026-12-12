@@ -2,7 +2,7 @@
 
 This document captures the full end-to-end architecture of **PaperSynthesia (Compact A4 `F3–F5`)** together with the complete, evidence-backed **Future ML Training & Fine-Tuning Action Plan** synthesized from our 6-auditor forensic review of [`recordings/session_20261212_145311/`](../recordings/session_20261212_145311/) (see [`AUDIT_SESSION_20261212_145311.md`](AUDIT_SESSION_20261212_145311.md)).
 
-> **Note**: Existing shipped LiteRT artifacts (`backend/models/bent_contact_shadow*.tflite`, currently `BentContactShadowNet-v2.2-colab-a100`) remain untouched in this release. Both trainers (`backend/train_contact_shadow_colab.py` and `backend/train_contact_shadow_metal.py`) are upgraded to **BentContactShadowNet v3.0** for the next training run.
+> **Note**: Existing shipped LiteRT artifacts (`backend/models/bent_contact_shadow*.tflite`, currently `BentContactShadowNet-v2.2-colab-a100`) remain untouched in this release. Both trainers (`backend/train_contact_shadow_colab.py` and `backend/train_contact_shadow_metal.py`) are upgraded to **BentContactShadowNet v3.1** for the next training run (while preserving existing v3 dataset cache paths/keys on Colab).
 
 ---
 
@@ -73,9 +73,9 @@ This document captures the full end-to-end architecture of **PaperSynthesia (Com
 
 ---
 
-## 2. BentContactShadowNet v3.0 Architecture & Training Upgrades
+## 2. BentContactShadowNet v3.1 Architecture & Training Upgrades
 
-Both [`backend/train_contact_shadow_metal.py`](../backend/train_contact_shadow_metal.py) and [`backend/train_contact_shadow_colab.py`](../backend/train_contact_shadow_colab.py) implement **BentContactShadowNet v3.0**, preserving **exact TFLite I/O tensor shapes** (`crop: [1, 64, 64, 8]`, `phys: [1, 6]` -> `contact_logit: [1, 1]`, `shadow_mask: [1, 16, 16, 1]`) and strictly restricting the model graph to **100% TFLite FP32/INT8 & LiteRT.js WASM XNNPACK compatible layers** (`Conv2D`, `DepthwiseConv2D`, `BatchNormalization`, `ReLU`, `GlobalAveragePooling2D`, `GlobalMaxPooling2D`, `UpSampling2D(nearest)`, `Dense`, `Reshape`, `Multiply`, `Add`, `Concatenate`, `Dropout`, `SpatialDropout2D` — zero `Lambda`, `einsum`, `LayerNorm`, or `GELU` ops).
+Both [`backend/train_contact_shadow_metal.py`](../backend/train_contact_shadow_metal.py) and [`backend/train_contact_shadow_colab.py`](../backend/train_contact_shadow_colab.py) implement **BentContactShadowNet v3.1**, preserving **exact TFLite I/O tensor shapes** (`crop: [1, 64, 64, 8]`, `phys: [1, 6]` -> `contact_logit: [1, 1]`, `shadow_mask: [1, 16, 16, 1]`) and strictly restricting the model graph to **100% TFLite FP32/INT8 & LiteRT.js WASM XNNPACK compatible layers** (`Conv2D`, `DepthwiseConv2D`, `BatchNormalization`, `ReLU`, `GlobalAveragePooling2D`, `GlobalMaxPooling2D`, `UpSampling2D(nearest)`, `Dense`, `Reshape`, `Multiply`, `Add`, `Concatenate`, `Dropout`, `SpatialDropout2D` — zero `Lambda`, `einsum`, `LayerNorm`, or `GELU` ops).
 
 ### 2.1 Architecture Upgrades (`build_bent_contact_shadow_net_v3`)
 
@@ -90,17 +90,17 @@ Both [`backend/train_contact_shadow_metal.py`](../backend/train_contact_shadow_m
 
 1. **Focal / Hover-Weighted Contact Loss (`make_focal_contact_loss`)**:
    - Logit-space focal BCE (`gamma=1.5`, `label_smoothing=0.03`) supporting soft MixUp targets, focusing gradient capacity on ambiguous hover traps and dark-key presses.
-2. **Soft Dice + BCE Auxiliary Mask Loss (`make_mask_soft_dice_bce_loss`)**:
-   - `0.55 * BCE + 0.45 * SoftDice` on `shadow_mask (16, 16, 1)` prevents sparse contact-crescent mask collapse.
-3. **Synchronized Augmentations & MixUp (`build_augmented_dataset_v3`)**:
+2. **Positive-Gated Soft Dice + Positive-Weighted Pixel BCE Mask Loss (`make_mask_soft_dice_bce_loss`)**:
+   - `0.55 * BCE_pos_weighted + 0.45 * has_pos * SoftDice(eps=1e-3)` on `shadow_mask (16, 16, 1)`: weights pixel BCE by `(1.0 + 4.0 * y_t)` and gates Soft Dice strictly to positive-mask samples (`sum(y_t) > 0.05`) with `eps = 1e-3`, fixing the v3.0 mask head collapse (`0.0015`) while keeping negative frames near `0`.
+3. **Synchronized Augmentations & Same-Key MixUp (`build_augmented_dataset_v3`)**:
    - Full dataset permutation prior to `tf.data` batching + per-sample synchronized 2D spatial shift (`+-3 px` on `crop[..., 0:7]` and `+-0.75 px` on `shadow_mask` via symmetric pad + `crop_and_resize`, keeping channel 7 `finger_geom_prior` centered on the tip).
-   - Cool-blue / stage-LED chromaticity (`B` gain up to `1.42x`, `R` down to `0.72x`) + diagonal spotlight glare + backlit proximal-shadow augmentation + bounds-safe `phys` jitter (leaving `phys[5]` clean).
-   - Batch **MixUp** (`p=0.30`, `Beta(0.35, 0.35)`) over `crop`, `phys`, `contact_logit`, `shadow_mask`, and sample weights.
+   - Cool-blue / stage-LED chromaticity (`r_gain` in `[0.58, 1.15]`, `b_gain` in `[0.85, 1.65]`, `p=0.50`, covering real `B/R > 2.1x` stage lighting) + diagonal spotlight glare + backlit proximal-shadow augmentation + bounds-safe `phys` jitter (leaving `phys[5]` clean).
+   - Batch **MixUp** (`p=0.30`, `Beta(0.35, 0.35)`) restricted strictly to same-key-type pairs (`|phys[5]_i - phys[5]_j| < 0.5`) so white-key and black-key `phys[5]` contexts are never corrupted.
 4. **Domain-Balanced Weighting & Stage-2 Hard-Negative Hover Mining**:
    - `compute_domain_balanced_weights` applies bounded inverse-sqrt group balancing across `(source_domain, is_bent, is_black_key)` subgroups, `1.35x` black-key positive emphasis, `1.45x` on-key hover-trap emphasis, and 50/50 positive/negative normalization.
    - Mid-training `mine_hard_negative_hover_weights` scores training negatives only (zero validation leakage) and boosts the top 20% highest-probability hover traps by `2.2x` (`+1.15x` on-key) for Phase 2 fine-tuning.
 5. **Multi-Domain Model Selection & Zero-Leakage INT8 Export**:
-   - `compute_multidomain_selection_score` combines `flat`, `bent_arch`, `black_keys`, and `stage_blue` AUROC with a `|auc_flat - auc_arch|` parity penalty and worst-group floor penalty.
+   - `compute_multidomain_selection_score` balances `flat`, `bent_arch`, `black_keys`, and `stage_blue` AUROC equally (`0.25` weight each) with a `|auc_flat - auc_arch|` parity penalty and worst-group floor penalty.
    - INT8 representative calibration datasets draw **exclusively from training samples** (zero held-out `val_1815` or `val_stage_blue` leakage).
 
 ### 2.3 Per-Key-Type Platt Calibration & Metadata Contract (`bent_contact_shadow_meta.json`)
@@ -109,7 +109,7 @@ To eliminate black-key recall compression while preserving tight white-key hover
 
 | JSON Key | Selector / Role | Bounds / Default |
 |---|---|---|
-| `temperature`, `logit_bias`, `threshold` | Global v2.2-compatible fallback | `T in [0.45, 2.8]`, `thr in [0.25, 0.75]` |
+| `temperature`, `logit_bias`, `threshold` | Global v2.2-compatible fallback | `T in [0.20, 2.8]` (66-pt grid, inside `[0.1, 10.0]` runtime bounds), `thr in [0.25, 0.75]` |
 | `temperature_white`, `logit_bias_white`, `threshold_white` | Applied when `phys[5] < 0.5` (white keys) | Falls back to global if `<25` samples |
 | `temperature_black`, `logit_bias_black`, `threshold_black` | Applied when `phys[5] >= 0.5` (black keys) | L2-shrunk toward global when scarce |
 | `dark_key_phys_threshold` | Runtime selector threshold on `phys[5]` | `0.5` |
@@ -175,14 +175,14 @@ The 6-auditor forensic review of `recordings/session_20261212_145311/` exposed t
 
 ## 4. Copy-Paste Commands for Future Training (Apple M4 Metal & Colab A100)
 
-> **Do not run during static audit** — these are the exact commands to invoke later when training **BentContactShadowNet v3.0** on Apple M4 Metal GPU or Google Colab A100.
+> **Do not run during static audit** — these are the exact commands to invoke later when training **BentContactShadowNet v3.1** on Apple M4 Metal GPU or Google Colab A100.
 
 ```bash
 # 1. Verify Apple M4 Metal GPU is visible to TensorFlow
 /Users/teoteo/Desktop/Hacka_final/hackstage.ai-2026/.venv/bin/python -c \
   "import tensorflow as tf; print(tf.__version__, tf.config.list_physical_devices('GPU'))"
 
-# 2. Run BentContactShadowNet v3.0 training on Apple M4 Metal GPU (baseline HACKA_2 sessions)
+# 2. Run BentContactShadowNet v3.1 training on Apple M4 Metal GPU (baseline HACKA_2 sessions)
 /Users/teoteo/Desktop/Hacka_final/hackstage.ai-2026/.venv/bin/python \
   backend/train_contact_shadow_metal.py \
   --recordings-dir /Users/teoteo/Desktop/HACKA_2/recordings \
@@ -192,7 +192,7 @@ The 6-auditor forensic review of `recordings/session_20261212_145311/` exposed t
   --lr 1.2e-3 \
   --seed 42
 
-# 3. Or run BentContactShadowNet v3.0 multi-domain training on Google Colab A100
+# 3. Or run BentContactShadowNet v3.1 multi-domain training on Google Colab A100
 python backend/train_contact_shadow_colab.py \
   --npz-path /content/drive/MyDrive/piano_v8/real_train_v80.npz \
   --live-train-session-dir recordings/session_20261212_163636 \

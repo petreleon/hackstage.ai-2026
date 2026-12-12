@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Google Colab A100 GPU trainer (v3.0) for BentContactShadowNet.
+"""Google Colab A100 GPU trainer (v3.1) for BentContactShadowNet.
 
-Trains `BentContactShadowNet v3.0` (dual-head FP32 + full-INT8 LiteRT) with strictly
+Trains `BentContactShadowNet v3.1` (dual-head FP32 + full-INT8 LiteRT) with strictly
 session-disjoint multi-domain evaluation & anti-overfitting regularization:
   - Train pool:
       1. 6 real sessions in `/content/drive/MyDrive/piano_v8/real_train_v80.npz`
@@ -11,14 +11,14 @@ session-disjoint multi-domain evaluation & anti-overfitting regularization:
       1. `session_20261202_1815` (warm overhead, flat + arch-bent)
       2. 100% of `recordings/session_20261212_145311/` (f=0..690, blue stage + black keys)
 
-v3.0 Architecture & Training Upgrades:
+v3.1 Architecture & Training Upgrades:
   - Multi-scale (3x3 + 5x5) depthwise-separable residual blocks + SE channel attention
   - Physics-guided FiLM conditioning (`Multiply` + `Add`) inside Stage 2 & Stage 3 blocks
-  - Focal / hover-weighted BCE + Soft Dice+BCE auxiliary mask loss + MixUp (Beta(0.35, 0.35))
+  - Focal / hover-weighted BCE + positive-gated Soft Dice & pos-weighted pixel BCE mask loss
+  - Same-key-type MixUp (`Beta(0.35, 0.35)`), stage-LED (`B/R > 2.1x`) & backlit augs
   - Domain-balanced / worst-group weighting + Stage-2 hard-negative hover mining
-  - Synchronized per-sample crop+mask 2D shift, LED/glare & backlit proximal-shadow augs
-  - Multi-domain checkpoint selection (flat, bent-arch, black-key, unseen blue stage)
-  - Per-key-type Platt calibration (`*_white`, `*_black`) alongside global keys in `_meta.json`
+  - Synchronized per-sample crop+mask 2D shift + balanced 0.25x4 multi-domain selection
+  - Per-key-type Platt calibration (`*_white`, `*_black`, `T in [0.20, 2.8]`) alongside global keys
 """
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ DEFAULT_TRAIN_SESSIONS: Tuple[str, ...] = (
 )
 DEFAULT_VAL_SESSIONS: Tuple[str, ...] = ("session_20261202_1815",)
 
-MODEL_VERSION = "BentContactShadowNet-v3.0-colab-a100"
+MODEL_VERSION = "BentContactShadowNet-v3.1-colab-a100"
 UPSCALE_FACTOR = 3
 
 _CANON_KEY_QUADS: Dict[int, np.ndarray] = build_canonical_key_quads_norm()
@@ -1267,7 +1267,7 @@ def extract_stage_val_full(
 
 
 # ---------------------------------------------------------------------------
-# Helpers & v3.0 Main Training Loop (imports v3.0 architecture/aug/losses/cal from metal)
+# Helpers & v3.1 Main Training Loop (imports v3.1 architecture/aug/losses/cal from metal)
 # ---------------------------------------------------------------------------
 def _concat_splits(splits: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
     non_empty = [s for s in splits if len(s.get("y", [])) > 0]
@@ -1278,7 +1278,7 @@ def _concat_splits(splits: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndar
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v3.0 on Colab A100")
+    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v3.1 on Colab A100")
     parser.add_argument("--npz-path", type=Path, default=DEFAULT_NPZ_PATH)
     parser.add_argument("--live-train-session-dir", type=Path, default=DEFAULT_LIVE_TRAIN_SESSION_DIR)
     parser.add_argument("--stage-session-dir", type=Path, default=DEFAULT_STAGE_SESSION_DIR)
@@ -1419,7 +1419,7 @@ def main() -> int:
     with tf.device(device_str):
         model = build_bent_contact_shadow_net_v3(tf, l2_weight=1e-4)
         total_params = int(model.count_params())
-        print(f"[Model] BentContactShadowNet v3.0 total_params = {total_params:,}")
+        print(f"[Model] BentContactShadowNet v3.1 total_params = {total_params:,}")
 
         steps_per_epoch = max(1, math.ceil(len(train_data["y"]) / float(args.batch_size)))
         warmup_steps = steps_per_epoch * 3
@@ -1801,7 +1801,7 @@ def main() -> int:
 
     meta: Dict[str, Any] = {
         "version": MODEL_VERSION,
-        "architecture": "BentContactShadowNet-v3.0",
+        "architecture": "BentContactShadowNet-v3.1",
         "params": total_params,
         "device": device_label,
         "tf_device": device_str,

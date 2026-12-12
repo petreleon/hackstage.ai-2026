@@ -1172,11 +1172,14 @@ class PianoVisionPipeline:
     # ------------------------------------------------------------------
 
     def _emit_note_on(self, midi: int, velocity: float, hand: str, finger_id: int) -> None:
+        vel_f = float(velocity)
+        if not math.isfinite(vel_f):
+            vel_f = 0.78
         self.transport.broadcast_json_threadsafe(
             {
                 "type": "note_on",
                 "midi": int(midi),
-                "velocity": round(max(0.1, min(1.0, float(velocity))), 3),
+                "velocity": round(max(0.1, min(1.0, vel_f)), 3),
                 "hand": hand,
                 "fingerId": int(finger_id),
             },
@@ -1402,7 +1405,7 @@ class PianoVisionPipeline:
                         pending_force_status = True
 
                     frame = self._read_next_frame()
-                    if frame is None:
+                    if frame is None or getattr(frame, "size", 0) == 0 or frame.ndim < 2 or frame.shape[0] <= 0 or frame.shape[1] <= 0:
                         if self._capture_error is not None:
                             now = time.monotonic()
                             if pending_force_status or (now - last_placeholder_t > 0.5):
@@ -1626,12 +1629,23 @@ class PianoVisionPipeline:
                     sheet_is_bent = bool(keys_res.is_bent)
 
                     for idx, f in enumerate(fingers):
+                        tip_px = getattr(f, "tip_px", None)
+                        tip_valid = False
+                        tx, ty = 0.0, 0.0
+                        if tip_px is not None:
+                            try:
+                                if len(tip_px) >= 2:
+                                    tx = float(tip_px[0])
+                                    ty = float(tip_px[1])
+                                    tip_valid = math.isfinite(tx) and math.isfinite(ty)
+                            except (TypeError, ValueError):
+                                tip_valid = False
+                        if not tip_valid:
+                            continue
+
                         fid = _finger_numeric_id(f, idx)
                         seen_finger_ids.add(fid)
 
-                        tip_px = getattr(f, "tip_px", None)
-                        tx = float(tip_px[0]) if tip_px is not None else 0.0
-                        ty = float(tip_px[1]) if tip_px is not None else 0.0
                         x_norm = _clamp01(tx / max(1.0, float(w_img)))
                         y_norm = _clamp01(ty / max(1.0, float(h_img)))
 
@@ -1669,12 +1683,17 @@ class PianoVisionPipeline:
                         shadow_prob = _clamp01(float(shadow_pred.prob)) if shadow_valid else 0.0
 
                         tip_uv = getattr(f, "tip_uv", None)
+                        u_val, v_val = x_norm, y_norm
                         if tip_uv is not None:
-                            u_val = _clamp01(float(tip_uv[0]))
-                            v_val = _clamp01(float(tip_uv[1]))
-                        else:
-                            u_val = x_norm
-                            v_val = y_norm
+                            try:
+                                if len(tip_uv) >= 2:
+                                    u_cand = float(tip_uv[0])
+                                    v_cand = float(tip_uv[1])
+                                    if math.isfinite(u_cand) and math.isfinite(v_cand):
+                                        u_val = _clamp01(u_cand)
+                                        v_val = _clamp01(v_cand)
+                            except (TypeError, ValueError):
+                                pass
 
                         h2_pressed = bool(getattr(f, "is_pressed", False))
                         was_pressed = self._finger_prev_pressed.get(fid, False)
@@ -1737,6 +1756,8 @@ class PianoVisionPipeline:
                             "left" if str(getattr(f, "hand_label", "Right")).lower().startswith("l") else "right"
                         )
                         vel = float(getattr(f, "velocity", 0.0) or getattr(f, "press_velocity", 0.78) or 0.78)
+                        if not math.isfinite(vel):
+                            vel = 0.78
 
                         prev_midi = self._finger_active_midi.get(fid)
                         self._finger_prev_pressed[fid] = bool(
@@ -1762,7 +1783,7 @@ class PianoVisionPipeline:
 
                         sh_int = (
                             _clamp01(float(shadow_pred.shadow_intensity))
-                            if shadow_pred is not None and math.isfinite(float(shadow_pred.shadow_intensity))
+                            if shadow_valid and shadow_pred is not None and math.isfinite(float(shadow_pred.shadow_intensity))
                             else None
                         )
                         finger_entry: Dict[str, Any] = {
@@ -2197,6 +2218,10 @@ class _TtyQuitWatcher:
 async def _run_server(args: argparse.Namespace) -> int:
     hacka2_dir = args.hacka2_dir.resolve()
     demo_path = hacka2_dir / DEFAULT_DEMO_REL
+    if not demo_path.is_file():
+        local_demo = REPO_ROOT / "recordings" / "session_20261212_163636" / "raw_cam.mp4"
+        if local_demo.is_file():
+            demo_path = local_demo
     video_path = args.video
     if args.demo_recording and video_path is None:
         video_path = demo_path

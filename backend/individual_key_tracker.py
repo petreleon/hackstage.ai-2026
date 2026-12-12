@@ -1973,6 +1973,15 @@ class IndividualKeyTracker:
     ) -> IndividualKeysResult:
         """Detect & track all 25 individual piano key polygons on `frame_bgr`."""
         t0 = time.perf_counter()
+        if (
+            frame_bgr is None
+            or not isinstance(frame_bgr, np.ndarray)
+            or frame_bgr.ndim < 2
+            or frame_bgr.shape[0] <= 0
+            or frame_bgr.shape[1] <= 0
+            or frame_bgr.size == 0
+        ):
+            return self._build_held_result(0, 0, t0)
         fh, fw = frame_bgr.shape[:2]
         if self._prev_frame_shape is not None and self._prev_frame_shape != (fh, fw):
             self.reset()
@@ -2045,6 +2054,8 @@ class IndividualKeyTracker:
         # Compute flat-plane homography prior quads in camera pixel space for all 25 keys
         all_prior_norm = np.vstack([_CANONICAL_QUADS_NORM[m] for m in range(53, 78)]).reshape(-1, 1, 2)
         all_prior_px = cv2.perspectiveTransform(all_prior_norm, H_use).reshape(25, 4, 2).astype(np.float64)
+        if not np.all(np.isfinite(all_prior_px)):
+            return self._build_held_result(fw, fh, t0)
         prior_quads_px: Dict[int, np.ndarray] = {53 + i: all_prior_px[i] for i in range(25)}
 
         # Assemble raw rectified quads -> project all detected quads back to camera pixels
@@ -2094,7 +2105,8 @@ class IndividualKeyTracker:
             stacked = np.vstack(rect_pts_list).reshape(-1, 1, 2)
             mapped = cv2.perspectiveTransform(stacked, H_rect_to_px).reshape(len(rect_midis), 4, 2)
             for idx, midi in enumerate(rect_midis):
-                raw_quads_px[midi] = mapped[idx].astype(np.float64)
+                q_m = mapped[idx].astype(np.float64)
+                raw_quads_px[midi] = q_m if np.all(np.isfinite(q_m)) else None
 
         # Stage 3: Occlusion hold + Neighbor IDW + Temporal Smoothing
         if source_mode == "contour_fallback":

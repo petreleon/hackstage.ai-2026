@@ -988,9 +988,13 @@ export function extractBentContactShadowCrop(
     outPhys && outPhys.length >= PHYS_DIM ? outPhys : new Float32Array(PHYS_DIM);
 
   if (
+    !rgba ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
     width <= 0 ||
     height <= 0 ||
     rgba.length < width * height * 4 ||
+    !tipPx ||
     !Number.isFinite(tipPx.x) ||
     !Number.isFinite(tipPx.y)
   ) {

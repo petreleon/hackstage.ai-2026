@@ -546,7 +546,17 @@ export function warpPerspectiveRgbFloat01(
 ): Float32Array {
   const needed = outW * outH * 3;
   const out = outRgb && outRgb.length >= needed ? outRgb : new Float32Array(needed);
-  if (srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0 || srcRgba.length < srcW * srcH * 4) {
+  if (
+    !Number.isFinite(srcW) ||
+    !Number.isFinite(srcH) ||
+    !Number.isFinite(outW) ||
+    !Number.isFinite(outH) ||
+    srcW <= 0 ||
+    srcH <= 0 ||
+    outW <= 0 ||
+    outH <= 0 ||
+    srcRgba.length < srcW * srcH * 4
+  ) {
     out.fill(0, 0, Math.max(0, needed));
     return out;
   }
@@ -641,7 +651,17 @@ export function warpPerspectiveGray(
   const gray = outGray && outGray.length >= nPix ? outGray : new Uint8Array(nPix);
   const rgba =
     outRgba && outRgba.length >= nPix * 4 ? outRgba : new Uint8ClampedArray(nPix * 4);
-  if (srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0 || srcRgba.length < srcW * srcH * 4) {
+  if (
+    !Number.isFinite(srcW) ||
+    !Number.isFinite(srcH) ||
+    !Number.isFinite(outW) ||
+    !Number.isFinite(outH) ||
+    srcW <= 0 ||
+    srcH <= 0 ||
+    outW <= 0 ||
+    outH <= 0 ||
+    srcRgba.length < srcW * srcH * 4
+  ) {
     gray.fill(240, 0, Math.max(0, nPix));
     for (let i = 0; i < nPix * 4; i += 4) {
       rgba[i] = 240;

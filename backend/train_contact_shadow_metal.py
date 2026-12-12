@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Apple M4 Metal GPU trainer (v3.0) for BentContactShadowNet.
+"""Apple M4 Metal GPU trainer (v3.1) for BentContactShadowNet.
 
-Trains `BentContactShadowNet v3.0` (dual-head FP32 + full-INT8 LiteRT) natively on
+Trains `BentContactShadowNet v3.1` (dual-head FP32 + full-INT8 LiteRT) natively on
 Apple Silicon Metal GPU (`/GPU:0` via `tensorflow==2.18.0` + `tensorflow-metal==1.2.0`):
 
-  - Architecture (`BentContactShadowNet v3.0`, 100% TFLite/XNNPACK compatible):
+  - Architecture (`BentContactShadowNet v3.1`, 100% TFLite/XNNPACK compatible):
       * Multi-scale depthwise-separable residual blocks (3x3 + 5x5) + SE attention
       * Physics-guided FiLM conditioning (`Multiply` + `Add` from `phys (6,)`) in deeper blocks
       * Exact I/O shapes: `crop: [1,64,64,8]`, `phys: [1,6]` -> `contact_logit: [1,1]`, `shadow_mask: [1,16,16,1]`
-  - Training & Regularization (v3.0):
-      * Focal / hover-weighted BCE + Soft Dice+BCE auxiliary mask loss
-      * Synchronized crop+mask 2D shift, MixUp, stage-LED chromaticity/glare, backlit aug
+  - Training & Regularization (v3.1):
+      * Focal / hover-weighted BCE + positive-gated Soft Dice & pos-weighted pixel BCE mask loss
+      * Synchronized crop+mask 2D shift, same-key MixUp, stage-LED chromaticity/glare, backlit aug
       * Domain-balanced / worst-group weighting + Stage-2 hard-negative hover mining
-      * 3-epoch linear warmup + CosineDecay + AdamW + EMA + multi-domain selection
+      * 3-epoch linear warmup + CosineDecay + AdamW + EMA + balanced multi-domain selection
       * Per-key-type Platt calibration (`*_white`, `*_black`) + v2.2-compatible global keys
   - Exports:
       * `backend/models/bent_contact_shadow.tflite` (FP32)
@@ -62,7 +62,7 @@ DEFAULT_MODELS_DIR = BACKEND_DIR / "models"
 DEFAULT_TRAIN_SESSIONS: Tuple[str, ...] = ("session_20261202_1504", "session_20261202_2013")
 DEFAULT_VAL_SESSIONS: Tuple[str, ...] = ("session_20261202_1815",)
 
-MODEL_VERSION = "BentContactShadowNet-v3.0-metal"
+MODEL_VERSION = "BentContactShadowNet-v3.1-metal"
 _BLACK_MIDIS: Set[int] = {int(s[0]) for s in BLACK_SPECS}
 
 # MediaPipe 21-landmark indices: finger_num (1..5) -> (mcp, pip, dip, tip)
@@ -809,7 +809,7 @@ def build_augmented_dataset_v3(
     source_domain: Optional[np.ndarray] = None,
     mixup_prob: float = 0.30,
 ) -> Any:
-    """Create v3.0 tf.data.Dataset with synced crop+mask shifts, stage-LED/glare, backlit aug & MixUp."""
+    """Create v3.1 tf.data.Dataset with synced crop+mask shifts, stage-LED/glare, backlit aug & same-key MixUp."""
     crops = data["crops"]
     phys = data["phys"]
     masks = data["masks"]
@@ -941,11 +941,11 @@ def build_augmented_dataset_v3(
         sh_op = tf.clip_by_value(sh_op - 0.50 * ramp, 0.0, 1.0)
         core_z = tf.clip_by_value(core_z - 0.28 * ramp, 0.0, 1.0)
 
-        # 2.5 Cool-blue / stage-LED chromaticity & diagonal spotlight glare (45%)
-        led_on = tf.cast(tf.random.uniform([B, 1, 1]) < 0.45, tf.float32)
-        r_gain = tf.random.uniform([B, 1, 1, 1], 0.72, 1.15)
+        # 2.5 Cool-blue / stage-LED chromaticity & diagonal spotlight glare (50%, covers B/R > 2.1x)
+        led_on = tf.cast(tf.random.uniform([B, 1, 1]) < 0.50, tf.float32)
+        r_gain = tf.random.uniform([B, 1, 1, 1], 0.58, 1.15)
         g_gain = tf.random.uniform([B, 1, 1, 1], 0.88, 1.08)
-        b_gain = tf.random.uniform([B, 1, 1, 1], 0.88, 1.42)
+        b_gain = tf.random.uniform([B, 1, 1, 1], 0.85, 1.65)
         rgb_led = tf.concat(
             [
                 rgb[:, :, :, 0:1] * r_gain,
@@ -1102,14 +1102,15 @@ def build_augmented_dataset_v3(
             axis=-1,
         )
 
-        # 8. MixUp regularization (p=mixup_prob, Beta(0.35, 0.35))
+        # 8. Same-key-type MixUp regularization (p=mixup_prob, Beta(0.35, 0.35))
         if mixup_prob > 0.0:
             perm_idx = tf.random.shuffle(tf.range(B))
             g1 = tf.random.gamma([B, 1], alpha=0.35)
             g2 = tf.random.gamma([B, 1], alpha=0.35)
             lam_beta = g1 / tf.maximum(g1 + g2, 1e-6)
             use_mix = tf.random.uniform([B, 1]) < mixup_prob
-            lam = tf.where(use_mix, lam_beta, tf.ones_like(lam_beta))
+            same_key = tf.abs(p[:, 5:6] - tf.gather(p[:, 5:6], perm_idx)) < 0.5
+            lam = tf.where(tf.logical_and(use_mix, same_key), lam_beta, tf.ones_like(lam_beta))
             lam_4d = lam[:, :, None, None]
             lam_1d = lam[:, 0]
             crop_out = lam_4d * crop_out + (1.0 - lam_4d) * tf.gather(crop_out, perm_idx)
@@ -1332,7 +1333,7 @@ def _ms_se_ds_block(
 
 
 def build_bent_contact_shadow_net_v3(tf: Any, l2_weight: float = 1e-4) -> Any:
-    """Build `BentContactShadowNet v3.0` (multi-scale SE + FiLM, exact v2.2 TFLite I/O shapes).
+    """Build `BentContactShadowNet v3.1` (multi-scale SE + FiLM, exact v2.2 TFLite I/O shapes).
 
     Uses ONLY TFLite FP32/INT8 & LiteRT.js WASM XNNPACK compatible layers.
     """
@@ -1430,19 +1431,22 @@ def make_focal_contact_loss(tf: Any, *, gamma: float = 1.5, label_smoothing: flo
 
 
 def make_mask_soft_dice_bce_loss(tf: Any):
-    """Soft Dice + BCE loss preventing 16x16 sparse contact-shadow mask collapse."""
+    """Positive-gated Soft Dice + positive-weighted pixel BCE preventing 16x16 shadow mask collapse."""
 
     def mask_soft_dice_bce_loss(y_true: Any, y_pred: Any) -> Any:
         y_t = tf.cast(y_true, tf.float32)
         y_p = tf.clip_by_value(tf.cast(y_pred, tf.float32), 1e-6, 1.0 - 1e-6)
-        bce = tf.keras.losses.binary_crossentropy(y_t, y_p)
-        bce_mean = tf.reduce_mean(bce, axis=[1, 2])
+        bce = -(y_t * tf.math.log(y_p) + (1.0 - y_t) * tf.math.log(1.0 - y_p))
+        pos_w = 1.0 + 4.0 * y_t
+        bce_mean = tf.reduce_mean(bce * pos_w, axis=[1, 2, 3])
         b = tf.shape(y_t)[0]
         yt_f = tf.reshape(y_t, [b, -1])
         yp_f = tf.reshape(y_p, [b, -1])
+        has_pos = tf.cast(tf.reduce_sum(yt_f, axis=-1) > 0.05, tf.float32)
+        eps = 1e-3
         inter = tf.reduce_sum(yt_f * yp_f, axis=-1)
         denom = tf.reduce_sum(yt_f, axis=-1) + tf.reduce_sum(yp_f, axis=-1)
-        dice_loss = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+        dice_loss = has_pos * (1.0 - (2.0 * inter + eps) / (denom + eps))
         return 0.55 * bce_mean + 0.45 * dice_loss
 
     return mask_soft_dice_bce_loss
@@ -1510,12 +1514,12 @@ def compute_multidomain_selection_score(
     auc_black: Optional[float] = None,
     auc_stage: Optional[float] = None,
 ) -> float:
-    """Multi-domain checkpoint score balancing flat, bent-arch, black-key, and stage-blue AUROC."""
-    terms: List[Tuple[float, float]] = [(0.30, auc_flat), (0.30, auc_arch)]
+    """Multi-domain checkpoint score equally balancing flat, bent-arch, black-key, and stage-blue AUROC."""
+    terms: List[Tuple[float, float]] = [(0.25, auc_flat), (0.25, auc_arch)]
     if auc_black is not None:
-        terms.append((0.20, auc_black))
+        terms.append((0.25, auc_black))
     if auc_stage is not None:
-        terms.append((0.20, auc_stage))
+        terms.append((0.25, auc_stage))
     w_sum = sum(w for w, _ in terms)
     base = sum((w / w_sum) * v for w, v in terms)
     min_grp = min(v for _, v in terms)
@@ -1638,7 +1642,7 @@ def fit_weighted_temperature_and_threshold(
     best_T = 1.0
     best_bias = 0.0
     best_nll = float("inf")
-    for T in np.linspace(0.45, 2.8, 48):
+    for T in np.linspace(0.20, 2.8, 66):
         for bias in np.linspace(-4.0, 4.5, 171):
             probs = np.clip(_sigmoid((logits + bias) / T), 1e-6, 1.0 - 1e-6)
             nll = -float(np.mean(w * (y * np.log(probs) + (1.0 - y) * np.log(1.0 - probs))))
@@ -1718,7 +1722,7 @@ def fit_per_key_calibration_and_thresholds(
         best_t = g_T
         best_b = g_bias
         best_obj = float("inf")
-        for t_cand in np.linspace(0.45, 2.8, 48):
+        for t_cand in np.linspace(0.20, 2.8, 66):
             for b_cand in np.linspace(-4.0, 4.5, 171):
                 probs = np.clip(_sigmoid((l_s + b_cand) / t_cand), 1e-6, 1.0 - 1e-6)
                 nll = -float(np.mean(w_s * (y_s * np.log(probs) + (1.0 - y_s) * np.log(1.0 - probs))))
@@ -1905,7 +1909,7 @@ def export_tflite_models(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v3.0 on Apple M4 Metal GPU")
+    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v3.1 on Apple M4 Metal GPU")
     parser.add_argument("--recordings-dir", type=Path, default=DEFAULT_RECORDINGS_DIR)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument(
@@ -1992,7 +1996,7 @@ def main() -> int:
         and int(np.sum((val_all["y"] <= 0.5) & val_is_blk)) >= 5
     )
 
-    # 2. Build v3.0 tf.data pipelines & model on Apple M4 Metal GPU
+    # 2. Build v3.1 tf.data pipelines & model on Apple M4 Metal GPU
     base_train_w = compute_domain_balanced_weights(train_data)
     train_ds = build_augmented_dataset_v3(
         tf, train_data, batch_size=args.batch_size, training=True, override_weights=base_train_w
@@ -2002,7 +2006,7 @@ def main() -> int:
     with tf.device(device_str):
         model = build_bent_contact_shadow_net_v3(tf, l2_weight=1e-4)
         total_params = int(model.count_params())
-        print(f"[Model] BentContactShadowNet v3.0 total_params = {total_params:,}")
+        print(f"[Model] BentContactShadowNet v3.1 total_params = {total_params:,}")
 
         steps_per_epoch = max(1, math.ceil(len(train_data["y"]) / float(args.batch_size)))
         warmup_steps = steps_per_epoch * 3
@@ -2266,7 +2270,7 @@ def main() -> int:
 
     meta: Dict[str, Any] = {
         "version": MODEL_VERSION,
-        "architecture": "BentContactShadowNet-v3.0",
+        "architecture": "BentContactShadowNet-v3.1",
         "params": total_params,
         "device": device_label,
         "tf_device": device_str,

@@ -560,6 +560,12 @@ export const App: React.FC = () => {
     setPaperHudOpen(true);
     engineModeRef.current = 'browser';
     bridgeRef.current?.disconnect();
+    for (const [midi, sources] of Array.from(heldSourcesRef.current.entries())) {
+      if (sources.has('paper')) {
+        pianoSynth.noteOff(midi, 'paper');
+      }
+    }
+    clearAllHeldKeys('paper');
 
     const launch = () => {
       const videoEl = browserVideoRef.current;
@@ -573,7 +579,7 @@ export const App: React.FC = () => {
     } else {
       window.requestAnimationFrame(launch);
     }
-  }, []);
+  }, [clearAllHeldKeys]);
 
   const handleStopBrowserAi = useCallback(() => {
     browserEngineRef.current?.stop();

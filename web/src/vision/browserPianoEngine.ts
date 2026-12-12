@@ -295,6 +295,7 @@ export class BrowserPianoEngine {
     });
 
     await this.startVideoElement(vid);
+    if (this.disposed) return;
     await vid.play().catch(() => {
       // Allow frame stepping even if autoplay requires user interaction
     });
@@ -481,6 +482,7 @@ export class BrowserPianoEngine {
       bendMaxPx: 0,
       trackedKeys: [],
       activeFingers: [],
+      shadowLatencyMs: 0,
     });
   }
 
@@ -544,10 +546,15 @@ export class BrowserPianoEngine {
           a.style.display = 'none';
           document.body.appendChild(a);
           a.click();
-          window.setTimeout(() => {
+          if (typeof window !== 'undefined') {
+            window.setTimeout(() => {
+              a.remove();
+              URL.revokeObjectURL(blobUrl);
+            }, 1500);
+          } else {
             a.remove();
             URL.revokeObjectURL(blobUrl);
-          }, 1500);
+          }
           this.lastRecName = savedName;
         }
 
@@ -583,6 +590,9 @@ export class BrowserPianoEngine {
     try {
       if (rec.state !== 'inactive') {
         rec.stop();
+      } else {
+        this.mediaRecorder = null;
+        this.activeRecName = null;
       }
     } catch {
       this.mediaRecorder = null;
@@ -668,7 +678,7 @@ export class BrowserPianoEngine {
         browserError: null,
         shadowModel: this.shadowNet?.version
           ? `${this.shadowNet.version} (Browser)`
-          : 'BentContactShadowNet-v2.2 (Browser)',
+          : null,
         shadowModelLoaded: Boolean(this.shadowNet),
       })
     );
@@ -749,6 +759,9 @@ export class BrowserPianoEngine {
         if (!this.running || this.disposed || token !== this.runToken) return;
 
         for (const det of detections) {
+          if (!det.tipPx || !Number.isFinite(det.tipPx.x) || !Number.isFinite(det.tipPx.y)) {
+            continue;
+          }
           seenSlots.add(det.slotId);
           const hit = this.keyTracker.mapPointPx(det.tipPx.x, det.tipPx.y, keysRes);
 
@@ -771,8 +784,10 @@ export class BrowserPianoEngine {
           );
           if (!this.running || this.disposed || token !== this.runToken) return;
 
-          totalShadowMs += shadowPred.latencyMs;
-          shadowCount += 1;
+          if (Number.isFinite(shadowPred.latencyMs)) {
+            totalShadowMs += shadowPred.latencyMs;
+            shadowCount += 1;
+          }
 
           const rawProb = clamp01(shadowPred.prob);
           const intensity = clamp01(shadowPred.shadowIntensity);
@@ -926,7 +941,7 @@ export class BrowserPianoEngine {
         this.recFrames += 1;
       }
       const recDurationSec = isRecording
-        ? Number(((nowMs - this.recStartMs) / 1000).toFixed(1))
+        ? Number((Math.max(0, nowMs - this.recStartMs) / 1000).toFixed(1))
         : 0;
 
       let lockState: PaperLockState = 'SEARCHING';
@@ -970,7 +985,7 @@ export class BrowserPianoEngine {
         trackedKeys: keysRes.keys,
         shadowModel: this.shadowNet?.version
           ? `${this.shadowNet.version} (Browser)`
-          : 'BentContactShadowNet-v2.2 (Browser)',
+          : null,
         shadowModelLoaded: Boolean(this.shadowNet),
         shadowLatencyMs: avgShadowLatencyMs,
         recording: isRecording,
@@ -1189,7 +1204,7 @@ export class BrowserPianoEngine {
       trackedKeys: [],
       shadowModel: this.shadowNet?.version
         ? `${this.shadowNet.version} (Browser)`
-        : 'BentContactShadowNet-v2.2 (Browser)',
+        : null,
       shadowModelLoaded: Boolean(this.shadowNet),
       shadowLatencyMs: 0,
       recording: false,
