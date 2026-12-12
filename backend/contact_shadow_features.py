@@ -1,0 +1,584 @@
+"""Bent-paper contact-shadow & fine-grained penumbra feature extractor.
+
+Pure `numpy` + `cv2` implementation targeting < 0.4 ms/finger on CPU.
+Designed to remain invariant to arched, bowed, V-creased, or S-waved A4 paper
+lighting gradients by fitting a local curved 2nd-order paper illumination model:
+
+    I_quad(x, y) = a + b*x + c*y + d*x^2 + e*x*y + f*y^2
+
+using robust MAD-trimmed least squares over non-skin, non-black-ink outer paper
+pixels around each fingertip ROI.
+
+Outputs from `extract_bent_contact_shadow_crop(...)`:
+  1. `crop_64x64x8_f32`: `(64, 64, 8)` float32 tensor in `[0, 1]`:
+       ch0: r_norm              - R / I_quad
+       ch1: g_norm              - G / I_quad
+       ch2: b_norm              - B / I_quad
+       ch3: shadow_opacity      - clip(1 - gray / I_quad, 0, 1) (FSD-inspired fine opacity)
+       ch4: penumbra_sharpness  - edge hardness / multi-scale DoG + Sobel of shadow_opacity
+       ch5: contact_core_zoom   - 2.2x zoomed shadow_opacity centered on fingertip-pad seam
+       ch6: contact_seam_grad   - 2.2x zoomed seam sharpness / gradient (0mm contact vs air gap)
+       ch7: finger_geom_prior   - scale-free 2D fingertip pad & distal shaft geometric prior
+  2. `phys_6_f32`: `(6,)` float32 vector:
+       [core_opacity, penumbra_sharpness_mean, gap_luminance,
+        ring_contrast, seam_gradient, is_dark_key_context]
+  3. `pseudo_shadow_mask_16x16_f32`: `(16, 16, 1)` float32 soft `[0..1]` local contact-shadow
+       target map centered on the shadow core directly under the fingertip pad.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Optional, Sequence, Tuple, Union
+
+import cv2
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Public Constants & Schema
+# ---------------------------------------------------------------------------
+CROP_SIZE: int = 64
+CROP_CHANNELS: int = 8
+PHYS_DIM: int = 6
+MASK_SIZE: int = 16
+
+CHANNEL_NAMES: Tuple[str, ...] = (
+    "r_norm",
+    "g_norm",
+    "b_norm",
+    "shadow_opacity",
+    "penumbra_sharpness",
+    "contact_core_zoom",
+    "contact_seam_grad",
+    "finger_geom_prior",
+)
+
+PHYS_FEATURE_NAMES: Tuple[str, ...] = (
+    "core_opacity",
+    "penumbra_sharpness_mean",
+    "gap_luminance",
+    "ring_contrast",
+    "seam_gradient",
+    "is_dark_key_context",
+)
+
+# Canonical crop span in units of `finger_scale_px` around TIP=(0, 0)
+CANON_X_MIN: float = -2.20
+CANON_X_MAX: float = 2.20
+CANON_Y_MIN: float = -2.65
+CANON_Y_MAX: float = 1.75
+CANON_SPAN: float = 4.40
+
+# 2.2x zoomed fingertip-pad seam span (4.40 / 2.00 = 2.2x)
+ZOOM_X_MIN: float = -1.00
+ZOOM_X_MAX: float = 1.00
+ZOOM_Y_MIN: float = -1.30
+ZOOM_Y_MAX: float = 0.70
+ZOOM_SPAN: float = 2.00
+
+MIN_FINGER_SCALE_PX: float = 6.0
+DEFAULT_FINGER_SCALE_PX: float = 22.0
+MIN_I_QUAD: float = 12.0
+
+Point2D = Union[Tuple[float, float], Sequence[float], np.ndarray]
+
+# ---------------------------------------------------------------------------
+# Precomputed Spatial Grids, Quadratic Bases & Masks (Zero Per-Call Overhead)
+# ---------------------------------------------------------------------------
+_FIT_SIZE: int = 16  # 16x16 = 256 samples for <0.05 ms robust quadratic surface fit
+_EYE6_REG: np.ndarray = np.diag([1e-6, 1e-4, 1e-4, 2e-4, 2e-4, 2e-4]).astype(np.float64)
+
+
+def _make_grid(n: int, x_min: float, x_max: float, y_min: float, y_max: float) -> Tuple[np.ndarray, np.ndarray]:
+    xs = x_min + ((np.arange(n, dtype=np.float32) + 0.5) / float(n)) * (x_max - x_min)
+    ys = y_min + ((np.arange(n, dtype=np.float32) + 0.5) / float(n)) * (y_max - y_min)
+    return np.meshgrid(xs, ys)
+
+
+def _quad_basis(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Build normalized quadratic basis [1, x, y, x^2, xy, y^2] with x, y scaled to ~[-1, 1]."""
+    x = (u / 2.20).astype(np.float64).ravel()
+    y = ((v + 0.45) / 2.20).astype(np.float64).ravel()
+    return np.column_stack([np.ones_like(x), x, y, x * x, x * y, y * y])
+
+
+_U_64, _V_64 = _make_grid(CROP_SIZE, CANON_X_MIN, CANON_X_MAX, CANON_Y_MIN, CANON_Y_MAX)
+_UZ_64, _VZ_64 = _make_grid(CROP_SIZE, ZOOM_X_MIN, ZOOM_X_MAX, ZOOM_Y_MIN, ZOOM_Y_MAX)
+_U_16, _V_16 = _make_grid(_FIT_SIZE, CANON_X_MIN, CANON_X_MAX, CANON_Y_MIN, CANON_Y_MAX)
+
+_BASIS_16_F64: np.ndarray = _quad_basis(_U_16, _V_16)  # (256, 6)
+
+# Precomputed 2D polynomial terms on 64x64 canonical & zoom grids (avoids macOS Accelerate matmul FPE warnings & faster!)
+def _poly_terms_2d(u: np.ndarray, v: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    x = (u / 2.20).astype(np.float32)
+    y = ((v + 0.45) / 2.20).astype(np.float32)
+    return x, y, (x * x).astype(np.float32), (x * y).astype(np.float32), (y * y).astype(np.float32)
+
+
+_XC_64, _YC_64, _X2C_64, _XYC_64, _Y2C_64 = _poly_terms_2d(_U_64, _V_64)
+_XZ_64, _YZ_64, _X2Z_64, _XYZ_64, _Y2Z_64 = _poly_terms_2d(_UZ_64, _VZ_64)
+
+# Finger shaft capsule distance: distal pad at (0, -0.25) -> shaft at (0, +2.0)
+def _shaft_dist(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    vc = np.clip(v, -0.25, 2.00)
+    return np.sqrt(u * u + (v - vc) * (v - vc))
+
+
+_SHAFT_DIST_16: np.ndarray = _shaft_dist(_U_16, _V_16)
+_OUTER_PAPER_MASK_16: np.ndarray = (_SHAFT_DIST_16 >= 0.92).ravel()
+
+# Channel 7: Scale-free geometric prior (fingertip pad disk + distal shaft)
+_R_TIP_64: np.ndarray = np.sqrt(_U_64 * _U_64 + _V_64 * _V_64)
+_SHAFT_DIST_64: np.ndarray = _shaft_dist(_U_64, _V_64)
+_FINGER_GEOM_PRIOR_64: np.ndarray = np.clip(
+    0.65 * np.exp(-(_R_TIP_64 / 0.55) ** 2)
+    + 0.35 * np.exp(-(_SHAFT_DIST_64 / 0.55) ** 2),
+    0.0,
+    1.0,
+).astype(np.float32)
+
+# Soft spatial window for 16x16 pseudo contact-shadow supervision target (aligned with canonical crop)
+_PSEUDO_WINDOW_64: np.ndarray = np.exp(
+    -((_U_64 / 1.05) ** 2 + ((_V_64 + 0.30) / 0.95) ** 2)
+).astype(np.float32)
+# Suppress proximal finger interior in pseudo mask so target focuses strictly on paper shadow under/around tip
+_PROXIMAL_SKIN_SUPPRESS_64: np.ndarray = (
+    1.0 - 0.85 * np.exp(-((_U_64 / 0.42) ** 2 + (np.maximum(_V_64 - 0.15, 0.0) / 0.90) ** 2))
+).astype(np.float32)
+_PSEUDO_WEIGHT_64: np.ndarray = (_PSEUDO_WINDOW_64 * _PROXIMAL_SKIN_SUPPRESS_64).astype(np.float32)
+
+# Precomputed physics scalar regions (on 64x64 zoom & canonical grids)
+# 1. Core contact crescent immediately under/distal to fingertip pad (zoom grid)
+_ZOOM_CORE_MASK: np.ndarray = (
+    (_UZ_64 >= -0.55) & (_UZ_64 <= 0.55) & (_VZ_64 >= -0.68) & (_VZ_64 <= 0.08)
+)
+# 2. Penumbra perimeter ring around fingertip contact zone (zoom grid)
+_RZ_SEAM: np.ndarray = np.sqrt(_UZ_64 * _UZ_64 + (_VZ_64 + 0.25) ** 2)
+_ZOOM_PERIM_MASK: np.ndarray = (_RZ_SEAM >= 0.14) & (_RZ_SEAM <= 0.88)
+# 3. Thin air-gap band right at fingertip distal boundary (zoom grid)
+_ZOOM_GAP_MASK: np.ndarray = (
+    (_UZ_64 >= -0.42) & (_UZ_64 <= 0.42) & (_VZ_64 >= -0.38) & (_VZ_64 <= 0.06)
+)
+# 4. Distal seam profile strip (for directional seam contrast)
+_ZOOM_NEAR_SEAM_MASK: np.ndarray = (
+    (_UZ_64 >= -0.45) & (_UZ_64 <= 0.45) & (_VZ_64 >= -0.45) & (_VZ_64 <= -0.05)
+)
+_ZOOM_FAR_SEAM_MASK: np.ndarray = (
+    (_UZ_64 >= -0.55) & (_UZ_64 <= 0.55) & (_VZ_64 >= -1.15) & (_VZ_64 <= -0.65)
+)
+# 5. Outer ring vs core on canonical grid
+_CANON_OUTER_RING_MASK: np.ndarray = (_SHAFT_DIST_64 >= 1.15) & (_SHAFT_DIST_64 <= 2.05)
+_CANON_CORE_MASK: np.ndarray = (_R_TIP_64 <= 0.65) & (_V_64 <= 0.15)
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+def _as_pt2(pt: Point2D) -> np.ndarray:
+    arr = np.asarray(pt, dtype=np.float64).reshape(-1)
+    return arr[:2]
+
+
+def _resolve_basis_and_scale(
+    tip_px: Point2D,
+    dip_px: Optional[Point2D] = None,
+    key_quad_px: Optional[np.ndarray] = None,
+    finger_scale_px: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Resolve fingertip center, orthonormal image-plane basis (e_x, e_y), and `s_finger_px`.
+
+    Canonical `-Y` in the crop points along `d_up` (from DIP -> TIP, or along the
+    individual bent key's local vertical axis if `dip_px` is omitted).
+    """
+    p_tip = _as_pt2(tip_px)
+
+    key_axis: Optional[np.ndarray] = None
+    key_width_px: float = 0.0
+    if key_quad_px is not None:
+        q = np.asarray(key_quad_px, dtype=np.float64).reshape(-1, 2)
+        if q.shape[0] >= 4 and np.all(np.isfinite(q[:4])):
+            tl, tr, br, bl = q[0], q[1], q[2], q[3]
+            w_top = float(np.linalg.norm(tr - tl))
+            w_bot = float(np.linalg.norm(br - bl))
+            key_width_px = 0.5 * (w_top + w_bot)
+            # Upward along the key (bottom rail -> top rail) matches playing finger direction
+            v_up = 0.5 * ((tl - bl) + (tr - br))
+            n_up = float(np.linalg.norm(v_up))
+            if n_up > 1e-3:
+                key_axis = v_up / n_up
+
+    d_up: Optional[np.ndarray] = None
+    d_tip_dip: float = 0.0
+    if dip_px is not None:
+        p_dip = _as_pt2(dip_px)
+        if np.all(np.isfinite(p_dip)):
+            vec = p_tip - p_dip
+            d_tip_dip = float(np.linalg.norm(vec))
+            if d_tip_dip > 2.5:
+                d_up = vec / d_tip_dip
+
+    if d_up is None:
+        d_up = key_axis if key_axis is not None else np.array([0.0, -1.0], dtype=np.float64)
+
+    if finger_scale_px is not None and math.isfinite(float(finger_scale_px)):
+        s_px = max(float(finger_scale_px), MIN_FINGER_SCALE_PX)
+    elif d_tip_dip > 1e-3:
+        floor_k = 0.36 * key_width_px if key_width_px > 6.0 else 0.0
+        s_px = max(d_tip_dip, floor_k, 10.0)
+    elif key_width_px > 6.0:
+        s_px = max(0.42 * key_width_px, 12.0)
+    else:
+        s_px = DEFAULT_FINGER_SCALE_PX
+
+    # Canonical -Y is d_up => canonical +Y is -d_up; right-handed basis (det = +1)
+    e_y = -d_up
+    e_x = np.array([e_y[1], -e_y[0]], dtype=np.float64)
+    return p_tip, e_x, e_y, s_px
+
+
+def _build_inverse_affine(
+    p_tip: np.ndarray,
+    e_x: np.ndarray,
+    e_y: np.ndarray,
+    s_px: float,
+    x_min: float,
+    y_min: float,
+    span: float,
+    out_size: int = CROP_SIZE,
+) -> np.ndarray:
+    """Build 2x3 inverse affine matrix mapping crop (col, row) -> source (x, y)."""
+    step = (span * s_px) / float(out_size)
+    u0 = x_min + 0.5 * span / float(out_size)
+    v0 = y_min + 0.5 * span / float(out_size)
+    origin = p_tip + (u0 * s_px) * e_x + (v0 * s_px) * e_y
+    m = np.empty((2, 3), dtype=np.float64)
+    m[0, 0] = step * e_x[0]
+    m[1, 0] = step * e_x[1]
+    m[0, 1] = step * e_y[0]
+    m[1, 1] = step * e_y[1]
+    m[0, 2] = origin[0]
+    m[1, 2] = origin[1]
+    return m
+
+
+def _detect_warm_skin_mask(b: np.ndarray, g: np.ndarray, r: np.ndarray) -> np.ndarray:
+    """Fast paper-adaptive skin mask on float32 BGR channels in [0..255]."""
+    rgb_sum = np.maximum(r + g + b, 30.0)
+    rb = r - b
+    rg = r - g
+    # Warm chromaticity + skin luminance gate (excludes neutral white/gray/black paper)
+    return (
+        (rb > 0.11 * rgb_sum)
+        & (rb >= 14.0)
+        & (rg >= 4.0)
+        & (r > 52.0)
+    )
+
+
+def _fast_quantile(vals: np.ndarray, q: float) -> float:
+    """Fast O(N) quantile via np.partition (3-4x faster than np.percentile on small 1D arrays)."""
+    n = vals.size
+    if n == 0:
+        return 0.0
+    k = min(n - 1, max(0, int(round(q * (n - 1)))))
+    return float(np.partition(vals, k)[k])
+
+
+def _fit_curved_paper_surface(
+    patch_bgr_f32: np.ndarray,
+    gray_64: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Fit 2nd-order local curved paper illumination surface `I_quad(x, y)` via robust LSQ.
+
+    Uses a 16x16 downsampled grid over non-skin, non-black-ink outer paper pixels so
+    curved paper gradients (arches, bows, V-creases) are factored out in < 0.06 ms.
+
+    Returns:
+        (i_quad_canon_64, i_quad_zoom_64, dark_ink_frac, paper_ref_p85)
+    """
+    small_bgr = cv2.resize(patch_bgr_f32, (_FIT_SIZE, _FIT_SIZE), interpolation=cv2.INTER_AREA)
+    b_s = small_bgr[:, :, 0]
+    g_s = small_bgr[:, :, 1]
+    r_s = small_bgr[:, :, 2]
+    y_s = (0.114 * b_s + 0.587 * g_s + 0.299 * r_s).ravel().astype(np.float64)
+
+    skin_s = _detect_warm_skin_mask(b_s, g_s, r_s).ravel()
+    cand = _OUTER_PAPER_MASK_16 & (~skin_s)
+    if int(np.count_nonzero(cand)) < 18:
+        cand = _OUTER_PAPER_MASK_16
+
+    cand_vals = y_s[cand]
+    p85 = _fast_quantile(cand_vals, 0.85) if cand_vals.size > 0 else _fast_quantile(gray_64.ravel(), 0.85)
+    p85 = max(p85, MIN_I_QUAD)
+
+    # Exclude black printed keys / dividers (< 44% of local bright paper)
+    ink_thresh = max(10.0, 0.44 * p85)
+    dark_ink_mask = cand & (y_s < ink_thresh)
+    n_cand = max(int(np.count_nonzero(cand)), 1)
+    dark_ink_frac = float(np.count_nonzero(dark_ink_mask)) / float(n_cand)
+
+    paper_mask = cand & (y_s >= ink_thresh)
+    n_paper = int(np.count_nonzero(paper_mask))
+
+    if n_paper < 12:
+        # Finger is mostly surrounded by dark printed black-key ink or desk:
+        # use high percentile of non-skin outer pixels as safe flat paper ceiling.
+        fallback_val = max(_fast_quantile(cand_vals, 0.90) if cand_vals.size > 0 else p85, MIN_I_QUAD)
+        i_canon = np.full((CROP_SIZE, CROP_SIZE), fallback_val, dtype=np.float32)
+        i_zoom = np.full((CROP_SIZE, CROP_SIZE), fallback_val, dtype=np.float32)
+        return i_canon, i_zoom, dark_ink_frac, p85
+
+    A = _BASIS_16_F64[paper_mask]
+    yv = y_s[paper_mask]
+
+    # Pass 1: regularized normal equations (6x6), using einsum to avoid macOS Accelerate FPE warnings
+    try:
+        ata = np.einsum("ni,nj->ij", A, A, optimize=False) + _EYE6_REG
+        aty = np.einsum("ni,n->i", A, yv, optimize=False)
+        coef = np.linalg.solve(ata, aty)
+        # Pass 2: MAD-trimmed robust refit (rejects cast shadow patches on outer paper)
+        pred = np.einsum("ni,i->n", A, coef, optimize=False)
+        resid = yv - pred
+        # Asymmetric trim: reject dark cast-shadow outliers aggressively, keep lit paper
+        abs_r = np.abs(resid)
+        mad = float(1.4826 * np.median(abs_r)) + 1.5
+        inliers = (resid >= -max(5.0, 1.8 * mad)) & (resid <= max(8.0, 2.6 * mad))
+        if int(np.count_nonzero(inliers)) >= 12:
+            Ai = A[inliers]
+            yi = yv[inliers]
+            ata_i = np.einsum("ni,nj->ij", Ai, Ai, optimize=False) + _EYE6_REG
+            aty_i = np.einsum("ni,n->i", Ai, yi, optimize=False)
+            coef = np.linalg.solve(ata_i, aty_i)
+    except np.linalg.LinAlgError:
+        coef = np.array([p85, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    c0, c1, c2, c3, c4, c5 = (float(coef[0]), float(coef[1]), float(coef[2]),
+                              float(coef[3]), float(coef[4]), float(coef[5]))
+    floor_v = max(MIN_I_QUAD, 0.35 * p85)
+    ceil_v = min(255.0, max(p85 * 1.45, floor_v + 15.0))
+
+    i_canon = np.clip(
+        c0 + c1 * _XC_64 + c2 * _YC_64 + c3 * _X2C_64 + c4 * _XYC_64 + c5 * _Y2C_64,
+        floor_v,
+        ceil_v,
+    ).astype(np.float32)
+    i_zoom = np.clip(
+        c0 + c1 * _XZ_64 + c2 * _YZ_64 + c3 * _X2Z_64 + c4 * _XYZ_64 + c5 * _Y2Z_64,
+        floor_v,
+        ceil_v,
+    ).astype(np.float32)
+    return i_canon, i_zoom, dark_ink_frac, p85
+
+
+def _compute_penumbra_sharpness(opacity_map: np.ndarray) -> np.ndarray:
+    """Compute fine-grained shadow-edge sharpness (DoG + Sobel magnitude) in [0, 1].
+
+    0mm contact shadows exhibit crisp high-frequency penumbra boundaries directly at
+    the fingertip-paper seam; hovering shadows exhibit soft, low-gradient blur.
+    """
+    blur_fine = cv2.GaussianBlur(opacity_map, (3, 3), 0.75)
+    blur_coarse = cv2.GaussianBlur(opacity_map, (9, 9), 2.40)
+    dog = np.abs(blur_fine - blur_coarse)
+    gx = cv2.Sobel(blur_fine, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blur_fine, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(gx * gx + gy * gy) * 0.25
+    sharp = 2.4 * dog + 1.4 * grad_mag
+    return np.clip(sharp, 0.0, 1.0).astype(np.float32)
+
+
+def _estimate_dark_key_context(
+    frame_bgr: np.ndarray,
+    key_quad_px: Optional[np.ndarray],
+    dark_ink_frac: float,
+    paper_ref_p85: float,
+) -> float:
+    """Return [0..1] estimate of whether the fingertip lies on/adjacent to a black key."""
+    score = float(np.clip(dark_ink_frac * 1.8, 0.0, 1.0))
+    if key_quad_px is None:
+        return score
+
+    q = np.asarray(key_quad_px, dtype=np.float64).reshape(-1, 2)
+    if q.shape[0] < 4 or not np.all(np.isfinite(q[:4])):
+        return score
+
+    # Sample 3 interior points near the upper/middle key body (away from finger tip)
+    h, w = frame_bgr.shape[:2]
+    tl, tr, br, bl = q[0], q[1], q[2], q[3]
+    top_mid = 0.5 * (tl + tr)
+    bot_mid = 0.5 * (bl + br)
+    luma_samples = []
+    for alpha in (0.18, 0.32, 0.48):
+        pt = (1.0 - alpha) * top_mid + alpha * bot_mid
+        xi = int(round(pt[0]))
+        yi = int(round(pt[1]))
+        if 0 <= xi < w and 0 <= yi < h:
+            bgr = frame_bgr[yi, xi]
+            luma = 0.114 * float(bgr[0]) + 0.587 * float(bgr[1]) + 0.299 * float(bgr[2])
+            luma_samples.append(luma)
+    if luma_samples:
+        med_luma = float(np.median(luma_samples))
+        key_dark = float(np.clip(1.0 - med_luma / max(paper_ref_p85 * 0.72, 18.0), 0.0, 1.0))
+        score = max(score, key_dark)
+    return float(np.clip(score, 0.0, 1.0))
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+def extract_bent_contact_shadow_crop(
+    frame_bgr: np.ndarray,
+    tip_px: Point2D,
+    dip_px: Optional[Point2D] = None,
+    key_quad_px: Optional[np.ndarray] = None,
+    finger_scale_px: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract bent-paper-invariant contact-shadow crop, physics features & pseudo shadow mask.
+
+    Args:
+        frame_bgr: Source BGR uint8 (or float32) camera frame `(H, W, 3)`.
+        tip_px: Fingertip `(x, y)` pixel coordinates in `frame_bgr`.
+        dip_px: Optional DIP joint `(x, y)` pixel coordinates for finger axis alignment.
+        key_quad_px: Optional `(4, 2)` `[TL, TR, BR, BL]` individual bent-key polygon from
+            `IndividualKeyTracker`, used for axis fallback, scale floor & dark-key context.
+        finger_scale_px: Optional explicit distal phalanx scale in pixels.
+
+    Returns:
+        `(crop_64x64x8_f32, phys_6_f32, pseudo_shadow_mask_16x16_f32)` with shapes:
+          - `crop_64x64x8_f32`: `(64, 64, 8)` float32 in `[0, 1]`
+          - `phys_6_f32`: `(6,)` float32
+          - `pseudo_shadow_mask_16x16_f32`: `(16, 16, 1)` float32 in `[0, 1]`
+    """
+    p_tip, e_x, e_y, s_px = _resolve_basis_and_scale(
+        tip_px, dip_px=dip_px, key_quad_px=key_quad_px, finger_scale_px=finger_scale_px
+    )
+
+    m_canon = _build_inverse_affine(
+        p_tip, e_x, e_y, s_px, CANON_X_MIN, CANON_Y_MIN, CANON_SPAN, CROP_SIZE
+    )
+    m_zoom = _build_inverse_affine(
+        p_tip, e_x, e_y, s_px, ZOOM_X_MIN, ZOOM_Y_MIN, ZOOM_SPAN, CROP_SIZE
+    )
+
+    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+    patch_canon_u8 = cv2.warpAffine(
+        frame_bgr, m_canon, (CROP_SIZE, CROP_SIZE), flags=flags, borderMode=cv2.BORDER_REPLICATE
+    )
+    patch_zoom_u8 = cv2.warpAffine(
+        frame_bgr, m_zoom, (CROP_SIZE, CROP_SIZE), flags=flags, borderMode=cv2.BORDER_REPLICATE
+    )
+
+    patch_canon = patch_canon_u8.astype(np.float32)
+    patch_zoom = patch_zoom_u8.astype(np.float32)
+
+    b_c = patch_canon[:, :, 0]
+    g_c = patch_canon[:, :, 1]
+    r_c = patch_canon[:, :, 2]
+    gray_c = 0.114 * b_c + 0.587 * g_c + 0.299 * r_c
+
+    gray_z = (
+        0.114 * patch_zoom[:, :, 0]
+        + 0.587 * patch_zoom[:, :, 1]
+        + 0.299 * patch_zoom[:, :, 2]
+    )
+
+    # Fit local curved 2nd-order paper illumination model I_quad(x, y)
+    i_quad_c, i_quad_z, dark_ink_frac, paper_p85 = _fit_curved_paper_surface(patch_canon, gray_c)
+    inv_iq_c = 1.0 / np.maximum(i_quad_c, MIN_I_QUAD)
+    inv_iq_z = 1.0 / np.maximum(i_quad_z, MIN_I_QUAD)
+
+    # 8 channels in [0, 1] float32
+    r_norm = np.clip(r_c * inv_iq_c, 0.0, 1.0)
+    g_norm = np.clip(g_c * inv_iq_c, 0.0, 1.0)
+    b_norm = np.clip(b_c * inv_iq_c, 0.0, 1.0)
+
+    lum_rel_c = gray_c * inv_iq_c
+    lum_rel_z = gray_z * inv_iq_z
+
+    shadow_opacity = np.clip(1.0 - lum_rel_c, 0.0, 1.0)
+    penumbra_sharpness = _compute_penumbra_sharpness(shadow_opacity)
+
+    contact_core_zoom = np.clip(1.0 - lum_rel_z, 0.0, 1.0)
+    contact_seam_grad = _compute_penumbra_sharpness(contact_core_zoom)
+
+    crop = np.empty((CROP_SIZE, CROP_SIZE, CROP_CHANNELS), dtype=np.float32)
+    crop[:, :, 0] = r_norm
+    crop[:, :, 1] = g_norm
+    crop[:, :, 2] = b_norm
+    crop[:, :, 3] = shadow_opacity
+    crop[:, :, 4] = penumbra_sharpness
+    crop[:, :, 5] = contact_core_zoom
+    crop[:, :, 6] = contact_seam_grad
+    crop[:, :, 7] = _FINGER_GEOM_PRIOR_64
+
+    # 6 physics contact-shadow scalars
+    core_opacity = float(np.mean(contact_core_zoom[_ZOOM_CORE_MASK]))
+    penumbra_sharp_mean = float(np.mean(contact_seam_grad[_ZOOM_PERIM_MASK]))
+    gap_luminance = float(np.clip(np.mean(lum_rel_z[_ZOOM_GAP_MASK]), 0.0, 1.2) / 1.2)
+    ring_contrast = float(
+        np.clip(
+            float(np.mean(lum_rel_c[_CANON_OUTER_RING_MASK]))
+            - float(np.mean(lum_rel_c[_CANON_CORE_MASK])),
+            -1.0,
+            1.0,
+        )
+    )
+    # Directional seam gradient: sharp dark contact core right at tip vs brighter paper distally
+    near_op = float(np.mean(contact_core_zoom[_ZOOM_NEAR_SEAM_MASK]))
+    far_op = float(np.mean(contact_core_zoom[_ZOOM_FAR_SEAM_MASK]))
+    seam_gradient = float(
+        np.clip(
+            0.55 * _fast_quantile(contact_seam_grad[_ZOOM_PERIM_MASK], 0.85)
+            + 0.45 * max(0.0, near_op - far_op),
+            0.0,
+            1.0,
+        )
+    )
+    is_dark_key = _estimate_dark_key_context(frame_bgr, key_quad_px, dark_ink_frac, paper_p85)
+
+    phys = np.array(
+        [
+            core_opacity,
+            penumbra_sharp_mean,
+            gap_luminance,
+            ring_contrast,
+            seam_gradient,
+            is_dark_key,
+        ],
+        dtype=np.float32,
+    )
+
+    # Soft 16x16 contact-shadow pseudo-mask aligned with canonical crop (excluding warm skin)
+    skin_c = _detect_warm_skin_mask(b_c, g_c, r_c).astype(np.float32)
+    non_skin_soft = 1.0 - 0.85 * skin_c
+    raw_mask_64 = shadow_opacity * non_skin_soft * _PSEUDO_WEIGHT_64
+    mask_16 = cv2.resize(raw_mask_64, (MASK_SIZE, MASK_SIZE), interpolation=cv2.INTER_AREA)
+    mask_16 = np.clip((mask_16 - 0.06) / 0.44, 0.0, 1.0).astype(np.float32)
+    pseudo_shadow_mask = mask_16[:, :, np.newaxis]
+
+    return crop, phys, pseudo_shadow_mask
+
+
+if __name__ == "__main__":
+    import time
+
+    # Quick synthetic curved-lighting latency & invariance smoke check
+    h, w = 720, 1280
+    yy, xx = np.meshgrid(np.linspace(-1, 1, h, dtype=np.float32), np.linspace(-1, 1, w, dtype=np.float32), indexing="ij")
+    # Strong curved arch shading across the frame
+    paper = np.clip(215.0 * (1.0 - 0.30 * xx * xx - 0.15 * yy + 0.10 * xx * yy), 40, 250)
+    frame = np.stack([paper, paper, paper], axis=-1).astype(np.uint8)
+    # Draw synthetic fingertip + sharp contact shadow
+    cv2.circle(frame, (640, 355), 14, (85, 85, 85), -1)
+    cv2.circle(frame, (640, 370), 12, (145, 165, 210), -1)
+
+    # Warm up
+    crop, phys, mask = extract_bent_contact_shadow_crop(frame, (640.0, 365.0), (640.0, 392.0))
+    n_runs = 400
+    t0 = time.perf_counter()
+    for _ in range(n_runs):
+        crop, phys, mask = extract_bent_contact_shadow_crop(frame, (640.0, 365.0), (640.0, 392.0))
+    ms = (time.perf_counter() - t0) * 1000.0 / n_runs
+    print(f"crop={crop.shape} {crop.dtype} range=[{crop.min():.3f}, {crop.max():.3f}]")
+    print(f"phys={phys.shape} {phys.dtype} vals={np.round(phys, 3)}")
+    print(f"mask={mask.shape} {mask.dtype} range=[{mask.min():.3f}, {mask.max():.3f}]")
+    print(f"latency={ms:.3f} ms/finger (target < 0.400 ms)")

@@ -1,7 +1,13 @@
-# Core CV & ML dependencies (shared with HACKA_2/.venv)
+# Core CV & LiteRT inference dependencies
 # Note: WebSocket (RFC 6455) and HTTP MJPEG/Health servers use Python stdlib asyncio only!
-numpy>=1.26.0
+numpy>=2.0.0
 opencv-python>=4.9.0
 mediapipe>=0.10.14
 ai-edge-litert>=1.0.0
 Pillow>=10.0.0
+
+# Optional Apple Silicon (M1–M4) Metal GPU training dependencies
+# (pre-installed in /Users/teoteo/Desktop/Hacka_final/hackstage.ai-2026/.venv for
+#  backend/train_contact_shadow_metal.py — not required for LiteRT runtime inference):
+# tensorflow==2.18.0
+# tensorflow-metal==1.2.0

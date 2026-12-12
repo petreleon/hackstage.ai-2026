@@ -33,14 +33,25 @@ import cv2
 import numpy as np
 
 BACKEND_DIR = Path(__file__).resolve().parent
-if str(BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(BACKEND_DIR))
+REPO_ROOT = BACKEND_DIR.parent
+for _p in (str(REPO_ROOT), str(BACKEND_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from ws_transport import RealtimeTransportServer
 
 DEFAULT_HACKA2_DIR = Path("/Users/teoteo/Desktop/HACKA_2")
 DEFAULT_DEMO_REL = Path("recordings/session_20261202_1815/raw_cam.mp4")
 VALID_BEND_MODES = ("none", "arch", "crease", "wave")
+VALID_CONTACT_MODES = ("hybrid", "shadow", "hacka2")
+# MediaPipe 21-landmark indices: finger_num (1=Thumb..5=Pinky) -> (TIP_idx, DIP_idx)
+_FINGER_TIP_DIP_IDX: Dict[int, Tuple[int, int]] = {
+    1: (4, 3),
+    2: (8, 7),
+    3: (12, 11),
+    4: (16, 15),
+    5: (20, 19),
+}
 
 
 def _open_webcam(index: int = 0) -> Optional[cv2.VideoCapture]:
@@ -205,6 +216,53 @@ def _clamp01(v: float) -> float:
     return max(0.0, min(1.0, float(v)))
 
 
+def _find_dip_px(
+    finger: Any,
+    skeletons: Sequence[Any],
+    tip_px: Tuple[float, float],
+) -> Optional[Tuple[float, float]]:
+    """Resolve the DIP landmark pixel coordinates corresponding to a TrackedFinger."""
+    if not skeletons:
+        return None
+    fnum = int(getattr(finger, "finger_num", 0))
+    pair = _FINGER_TIP_DIP_IDX.get(fnum)
+    if pair is None:
+        return None
+    tip_idx, dip_idx = pair
+    hand_label = str(getattr(finger, "hand_label", "")).lower()
+
+    best_dip: Optional[Tuple[float, float]] = None
+    best_dist = float("inf")
+    tx, ty = float(tip_px[0]), float(tip_px[1])
+
+    for skel in skeletons:
+        pts = getattr(skel, "landmarks_px", None)
+        if pts is None or len(pts) <= max(tip_idx, dip_idx):
+            continue
+        arr = np.asarray(pts, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] < 2:
+            continue
+        s_label = str(getattr(skel, "hand_label", "")).lower()
+        sx, sy = float(arr[tip_idx, 0]), float(arr[tip_idx, 1])
+        dist = float(np.hypot(sx - tx, sy - ty))
+        # Prefer matching hand_label strongly if both hands are present
+        if hand_label and s_label and hand_label[0] != s_label[0]:
+            dist += 1e4
+        if dist < best_dist:
+            best_dist = dist
+            best_dip = (float(arr[dip_idx, 0]), float(arr[dip_idx, 1]))
+    return best_dip
+
+
+def _normalize_shadow_prob(prob: float, threshold: float) -> float:
+    """Piecewise-linearly map calibrated shadow prob so threshold -> 0.50."""
+    p = _clamp01(prob)
+    th = max(0.05, min(0.95, float(threshold)))
+    if p <= th:
+        return 0.5 * (p / th)
+    return 0.5 + 0.5 * ((p - th) / (1.0 - th))
+
+
 class PianoVisionPipeline:
     """Runs capture + bend warp + HACKA_2 + IndividualKeyTracker on a dedicated thread."""
 
@@ -222,6 +280,9 @@ class PianoVisionPipeline:
         draw_overlay: bool = False,
         no_hand_tracker: bool = False,
         hand_backend: str = "hybrid",
+        contact_mode: str = "hybrid",
+        shadow_model_path: Optional[Path] = None,
+        shadow_int8: bool = False,
         public_host: str = "localhost",
         http_port: int = 8766,
         jpeg_quality: int = 75,
@@ -238,6 +299,9 @@ class PianoVisionPipeline:
         self.draw_overlay = bool(draw_overlay)
         self.no_hand_tracker = bool(no_hand_tracker)
         self.hand_backend = hand_backend
+        self.contact_mode = contact_mode if contact_mode in VALID_CONTACT_MODES else "hybrid"
+        self.shadow_model_path = shadow_model_path.resolve() if shadow_model_path is not None else None
+        self.shadow_int8 = bool(shadow_int8)
         self.video_url = f"http://{public_host}:{int(http_port)}/video"
         self.jpeg_quality = max(40, min(95, int(jpeg_quality)))
         self.status_interval = 1.0 / max(5.0, min(30.0, float(status_hz)))
@@ -264,9 +328,14 @@ class PianoVisionPipeline:
         self._page_tracker: Any = None
         self._key_tracker: Any = None
         self._apply_bend_fn: Any = None
+        self._shadow_detector: Any = None
+        self._shadow_model_loaded: bool = False
+        self._shadow_model_name: Optional[str] = None
+        self._shadow_latency_ms: float = 0.0
 
-        # Note-on/note-off tracking across frames (keyed by integer fingerId)
+        # Note-on/note-off & contact hysteresis tracking across frames (keyed by integer fingerId)
         self._finger_active_midi: Dict[int, int] = {}
+        self._finger_prev_pressed: Dict[int, bool] = {}
         self._last_status_sent_t: float = 0.0
         self._fps_times: Deque[float] = deque(maxlen=30)
         self._current_fps: int = 0
@@ -286,6 +355,10 @@ class PianoVisionPipeline:
             "bendSim": self.bend_sim,
             "calibrated": False,
             "darkModeBoost": False,
+            "contactMode": self.contact_mode,
+            "shadowModel": None,
+            "shadowModelLoaded": False,
+            "shadowLatencyMs": 0.0,
         }
 
     # ------------------------------------------------------------------
@@ -335,6 +408,38 @@ class PianoVisionPipeline:
 
         self._key_tracker = IndividualKeyTracker()
         self._apply_bend_fn = apply_paper_bend_warp
+
+        # Load BentContactShadowDetector (gracefully degrades if model file is missing)
+        self._shadow_detector = None
+        self._shadow_model_loaded = False
+        self._shadow_model_name = None
+        try:
+            from contact_shadow_inference import BentContactShadowDetector
+
+            detector = BentContactShadowDetector(
+                model_path=self.shadow_model_path,
+                int8=self.shadow_int8,
+            )
+            self._shadow_detector = detector
+            self._shadow_model_loaded = bool(getattr(detector, "is_loaded", True))
+            self._shadow_model_name = str(getattr(detector, "version", "BentContactShadowNet"))
+            info = detector.model_info()
+            print(
+                f"[piano_ws_server] Loaded {self._shadow_model_name} "
+                f"({info.get('quantization', 'fp32')}, runtime={info.get('runtime', 'litert')}, "
+                f"contact_mode={self.contact_mode}, threshold={detector.threshold:.2f})"
+            )
+        except FileNotFoundError as exc:
+            print(f"[piano_ws_server] BentContactShadowDetector model not found ({exc}); degrading to HACKA_2 contact.")
+        except Exception as exc:
+            print(f"[piano_ws_server] Warning: BentContactShadowDetector unavailable ({exc}); degrading to HACKA_2 contact.")
+
+        with self._health_lock:
+            self._health["shadowModel"] = self._shadow_model_name
+            self._health["shadowModelLoaded"] = self._shadow_model_loaded
+            self._health["shadowLatencyMs"] = 0.0
+            self._health["contactMode"] = self.contact_mode
+        self.transport.update_health(self.get_health())
 
         if self.no_hand_tracker:
             from page_tracker import PageTracker
@@ -523,6 +628,7 @@ class PianoVisionPipeline:
         )
 
     def _release_all_active_notes(self) -> None:
+        self._finger_prev_pressed.clear()
         if not self._finger_active_midi:
             return
         for fid, midi in list(self._finger_active_midi.items()):
@@ -668,11 +774,13 @@ class PianoVisionPipeline:
             H_norm_to_px = getattr(page, "H_norm_to_cam", None)
             keys_res = self._key_tracker.update(work_frame, H_norm_to_px, hand_boxes)
 
-            # 4. Map fingertips via IndividualKeyTracker (exact bent-key polygons!) & emit note events
+            # 4. Map fingertips via IndividualKeyTracker (exact bent-key polygons!) + BentContactShadowDetector
             suppress_new = (page.status == "HOLD") and (keys_res.keys_locked == 0)
             active_fingers_payload: List[Dict[str, Any]] = []
             seen_finger_ids: Set[int] = set()
             active_midis: Set[int] = set()
+            frame_shadow_latencies: List[float] = []
+            sheet_is_bent = bool(keys_res.is_bent)
 
             for idx, f in enumerate(fingers):
                 fid = _finger_numeric_id(f, idx)
@@ -691,6 +799,26 @@ class PianoVisionPipeline:
                 elif getattr(f, "hit", None) is not None:
                     midi_val = int(f.hit.key.midi)
 
+                matched_key = keys_res.keys_by_midi.get(midi_val) if midi_val is not None else None
+                key_quad_px = matched_key.quad_px if matched_key is not None else None
+                dip_px = _find_dip_px(f, skeletons, (tx, ty))
+                raw_scale = getattr(f, "s_finger_px", 0.0)
+                finger_scale_px = float(raw_scale) if raw_scale and float(raw_scale) > 4.0 else None
+
+                shadow_pred = None
+                if self._shadow_detector is not None:
+                    try:
+                        shadow_pred = self._shadow_detector.predict(
+                            work_frame,
+                            (tx, ty),
+                            dip_px=dip_px,
+                            key_quad_px=key_quad_px,
+                            finger_scale_px=finger_scale_px,
+                        )
+                        frame_shadow_latencies.append(float(shadow_pred.latency_ms))
+                    except Exception:
+                        shadow_pred = None
+
                 tip_uv = getattr(f, "tip_uv", None)
                 if tip_uv is not None:
                     u_val = _clamp01(float(tip_uv[0]))
@@ -699,7 +827,45 @@ class PianoVisionPipeline:
                     u_val = x_norm
                     v_val = y_norm
 
-                is_pressed = bool(getattr(f, "is_pressed", False)) and (midi_val is not None)
+                h2_pressed = bool(getattr(f, "is_pressed", False))
+                was_pressed = self._finger_prev_pressed.get(fid, False)
+
+                if midi_val is None:
+                    is_pressed = False
+                elif self.contact_mode == "hacka2" or shadow_pred is None:
+                    is_pressed = h2_pressed
+                elif self.contact_mode == "shadow":
+                    th = float(getattr(self._shadow_detector, "threshold", 0.38))
+                    rel_th = max(0.18, th - 0.12)
+                    is_pressed = (
+                        shadow_pred.prob >= rel_th if was_pressed else shadow_pred.prob >= th
+                    )
+                else:
+                    # hybrid mode: blend BentContactShadowDetector with HACKA_2 signal,
+                    # weighting BentContactShadowNet stronger when paper is bent (curved shading!)
+                    th = float(getattr(self._shadow_detector, "threshold", 0.38))
+                    s_norm = _normalize_shadow_prob(shadow_pred.prob, th)
+                    raw_h2_conf = getattr(f, "press_confidence", None)
+                    if raw_h2_conf is None:
+                        h2_conf = 0.85 if h2_pressed else 0.15
+                    else:
+                        h2_conf = _clamp01(float(raw_h2_conf))
+                        if h2_pressed:
+                            h2_conf = max(h2_conf, 0.58)
+                    w_shadow = 0.68 if sheet_is_bent else 0.42
+                    fused = w_shadow * s_norm + (1.0 - w_shadow) * h2_conf
+                    if was_pressed:
+                        is_pressed = (fused >= 0.40) or (
+                            h2_pressed and shadow_pred.prob >= th * 0.65
+                        )
+                    else:
+                        is_pressed = (
+                            (fused >= 0.54)
+                            or (h2_pressed and shadow_pred.prob >= th * 0.55)
+                            or (sheet_is_bent and shadow_pred.prob >= max(th + 0.18, 0.56))
+                        )
+
+                self._finger_prev_pressed[fid] = is_pressed
                 hand_str = (
                     "left" if str(getattr(f, "hand_label", "Right")).lower().startswith("l") else "right"
                 )
@@ -734,9 +900,22 @@ class PianoVisionPipeline:
                 }
                 if midi_val is not None:
                     finger_entry["midi"] = midi_val
+                if shadow_pred is not None:
+                    finger_entry["shadowProb"] = round(float(shadow_pred.prob), 3)
+                    finger_entry["shadowIntensity"] = round(float(shadow_pred.shadow_intensity), 3)
                 active_fingers_payload.append(finger_entry)
 
+            if frame_shadow_latencies:
+                mean_lat = float(sum(frame_shadow_latencies)) / float(len(frame_shadow_latencies))
+                if self._shadow_latency_ms <= 0.0:
+                    self._shadow_latency_ms = mean_lat
+                else:
+                    self._shadow_latency_ms = 0.35 * mean_lat + 0.65 * self._shadow_latency_ms
+
             # Release any finger that disappeared from view this frame
+            for fid in list(self._finger_prev_pressed.keys()):
+                if fid not in seen_finger_ids:
+                    self._finger_prev_pressed.pop(fid, None)
             for fid in list(self._finger_active_midi.keys()):
                 if fid not in seen_finger_ids:
                     old_midi = self._finger_active_midi.pop(fid)
@@ -772,6 +951,7 @@ class PianoVisionPipeline:
             total_keys = int(keys_res.total_keys)
 
             # Update /health telemetry on every frame
+            shadow_lat = round(float(self._shadow_latency_ms), 2)
             health_snap = {
                 "ok": True,
                 "fps": self._current_fps,
@@ -786,6 +966,10 @@ class PianoVisionPipeline:
                 "bendSim": self.bend_sim,
                 "calibrated": calibrated,
                 "darkModeBoost": self._dark_mode_boost,
+                "contactMode": self.contact_mode,
+                "shadowModel": self._shadow_model_name,
+                "shadowModelLoaded": self._shadow_model_loaded,
+                "shadowLatencyMs": shadow_lat,
                 "trackerMode": str(getattr(keys_res, "source_mode", "")),
                 "processingMs": round(float(getattr(keys_res, "processing_ms", 0.0)), 2),
             }
@@ -825,6 +1009,9 @@ class PianoVisionPipeline:
                     "videoUrl": self.video_url,
                     "sourceMode": self._source_mode,
                     "bendSim": self.bend_sim,
+                    "shadowModel": self._shadow_model_name,
+                    "shadowModelLoaded": self._shadow_model_loaded,
+                    "shadowLatencyMs": shadow_lat,
                     "activeFingers": active_fingers_payload,
                     "keys": keys_payload,
                 }
@@ -836,6 +1023,7 @@ class PianoVisionPipeline:
                 self._last_status_sent_t = now_t
 
     def _publish_error_status(self) -> None:
+        shadow_lat = round(float(self._shadow_latency_ms), 2)
         health_snap = {
             "ok": False,
             "error": self._capture_error,
@@ -850,6 +1038,10 @@ class PianoVisionPipeline:
             "bendSim": self.bend_sim,
             "calibrated": False,
             "darkModeBoost": self._dark_mode_boost,
+            "contactMode": self.contact_mode,
+            "shadowModel": self._shadow_model_name,
+            "shadowModelLoaded": self._shadow_model_loaded,
+            "shadowLatencyMs": shadow_lat,
         }
         with self._health_lock:
             self._health = health_snap
@@ -870,6 +1062,9 @@ class PianoVisionPipeline:
                 "videoUrl": self.video_url,
                 "sourceMode": self._source_mode,
                 "bendSim": self.bend_sim,
+                "shadowModel": self._shadow_model_name,
+                "shadowModelLoaded": self._shadow_model_loaded,
+                "shadowLatencyMs": shadow_lat,
                 "activeFingers": [],
                 "keys": [],
             },
@@ -953,6 +1148,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="HACKA_2 hand contact backend (default: hybrid)",
     )
     parser.add_argument(
+        "--contact-mode",
+        choices=list(VALID_CONTACT_MODES),
+        default="hybrid",
+        help="Fingertip contact decision mode: hybrid (BentContactShadowNet + HACKA_2), shadow, or hacka2 (default: hybrid)",
+    )
+    parser.add_argument(
+        "--shadow-model",
+        type=Path,
+        default=None,
+        help="Optional path to bent_contact_shadow.tflite (default: backend/models/bent_contact_shadow.tflite)",
+    )
+    parser.add_argument(
+        "--shadow-int8",
+        action="store_true",
+        help="Use INT8 quantized BentContactShadowNet model (bent_contact_shadow_int8.tflite)",
+    )
+    parser.add_argument(
         "--jpeg-quality",
         type=int,
         default=75,
@@ -1007,6 +1219,9 @@ async def _run_server(args: argparse.Namespace) -> int:
         draw_overlay=args.draw_overlay,
         no_hand_tracker=args.no_hand_tracker,
         hand_backend=args.hand_backend,
+        contact_mode=args.contact_mode,
+        shadow_model_path=args.shadow_model,
+        shadow_int8=args.shadow_int8,
         public_host=args.public_host,
         http_port=args.http_port,
         jpeg_quality=args.jpeg_quality,

@@ -1,0 +1,146 @@
+{
+  "version": "BentContactShadowNet-v1.0-metal",
+  "architecture": "BentContactShadowNet",
+  "params": 195202,
+  "device": "Apple M4 Metal GPU",
+  "tf_device": "/GPU:0",
+  "tf_version": "2.18.0",
+  "trained_at_utc": "2026-12-12T12:07:36Z",
+  "train_wall_seconds": 266.09,
+  "total_wall_seconds": 274.17,
+  "best_epoch": 15,
+  "epochs": 20,
+  "train_sessions": [
+    "session_20261202_1504",
+    "session_20261202_2013"
+  ],
+  "val_sessions": [
+    "session_20261202_1815"
+  ],
+  "train_samples": 6681,
+  "train_pos": 1215,
+  "train_neg": 5466,
+  "val_samples_flat": 1512,
+  "val_samples_arch": 1512,
+  "temperature": 0.65,
+  "threshold": 0.38,
+  "channel_names": [
+    "r_norm",
+    "g_norm",
+    "b_norm",
+    "shadow_opacity",
+    "penumbra_sharpness",
+    "contact_core_zoom",
+    "contact_seam_grad",
+    "finger_geom_prior"
+  ],
+  "phys_feature_names": [
+    "core_opacity",
+    "penumbra_sharpness_mean",
+    "gap_luminance",
+    "ring_contrast",
+    "seam_gradient",
+    "is_dark_key_context"
+  ],
+  "crop_shape": [
+    64,
+    64,
+    8
+  ],
+  "phys_dim": 6,
+  "shadow_mask_shape": [
+    16,
+    16,
+    1
+  ],
+  "val_metrics": {
+    "combined_flat_and_arch": {
+      "auroc": 0.9639,
+      "f1": 0.843,
+      "precision": 0.8007,
+      "recall": 0.8901,
+      "hover_fpr": 0.0488,
+      "accuracy": 0.9401
+    },
+    "flat": {
+      "auroc": 0.9652,
+      "f1": 0.8551,
+      "precision": 0.8167,
+      "recall": 0.8974,
+      "hover_fpr": 0.0444,
+      "accuracy": 0.9451
+    },
+    "bent_arch": {
+      "auroc": 0.9624,
+      "f1": 0.831,
+      "precision": 0.785,
+      "recall": 0.8828,
+      "hover_fpr": 0.0533,
+      "accuracy": 0.9352
+    },
+    "int8_flat": {
+      "auroc": 0.9653,
+      "f1": 0.8532,
+      "precision": 0.8072,
+      "recall": 0.9048,
+      "hover_fpr": 0.0476,
+      "accuracy": 0.9438
+    },
+    "int8_bent_arch": {
+      "auroc": 0.9628,
+      "f1": 0.8316,
+      "precision": 0.7832,
+      "recall": 0.8864,
+      "hover_fpr": 0.0541,
+      "accuracy": 0.9352
+    },
+    "shadow_mask_peak_touch": 0.0761,
+    "shadow_mask_peak_hover": 0.0473
+  },
+  "export": {
+    "fp32_bytes": 773544,
+    "int8_bytes": 279136,
+    "int8_quant_mode": "full_int8_float_io",
+    "inputs": [
+      {
+        "name": "serving_default_crop:0",
+        "shape": [
+          1,
+          64,
+          64,
+          8
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      },
+      {
+        "name": "serving_default_phys:0",
+        "shape": [
+          1,
+          6
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "StatefulPartitionedCall_1:0",
+        "shape": [
+          1,
+          1
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      },
+      {
+        "name": "StatefulPartitionedCall_1:1",
+        "shape": [
+          1,
+          16,
+          16,
+          1
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      }
+    ]
+  },
+  "logit_bias": -2.3
+}
