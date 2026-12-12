@@ -18,7 +18,9 @@ __pycache__/
 *.pyc
 .env*
 
-# Local camera session recordings (track archived audit session)
+# Local camera session recordings (track archived audit & live demo sessions)
 recordings/*
 !recordings/session_20261212_145311/
 !recordings/session_20261212_145311/**
+!recordings/session_20261212_163636/
+!recordings/session_20261212_163636/**
