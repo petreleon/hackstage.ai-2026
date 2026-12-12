@@ -1,0 +1,7 @@
+# Core CV & ML dependencies (shared with HACKA_2/.venv)
+# Note: WebSocket (RFC 6455) and HTTP MJPEG/Health servers use Python stdlib asyncio only!
+numpy>=1.26.0
+opencv-python>=4.9.0
+mediapipe>=0.10.14
+ai-edge-litert>=1.0.0
+Pillow>=10.0.0
