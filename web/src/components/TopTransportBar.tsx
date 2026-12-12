@@ -213,10 +213,10 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
 
   return (
     <header className="relative z-30 flex shrink-0 select-none flex-col border-b border-white/10 bg-[#0a0f1d]/94 backdrop-blur-xl">
-      {/* ROW 1: Primary Transport & Controls (52px, zero-overlap flex geometry) */}
-      <div className="flex h-[52px] w-full items-center justify-between gap-2 px-3">
-        {/* LEFT: Compact Brand + Song Picker (flex-1 min-w-0 so it truncates cleanly without ever colliding) */}
-        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+      {/* ROW 1: Primary Transport & Controls (52px, scrollable horizontally below lg, zero-overlap everywhere) */}
+      <div className="no-scrollbar flex h-[52px] w-full items-center justify-between gap-2 overflow-x-auto pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] lg:overflow-visible">
+        {/* LEFT: Compact Brand + Song Picker (never crushes on mobile; truncates cleanly on desktop) */}
+        <div className="flex shrink-0 items-center gap-2 lg:min-w-0 lg:flex-1 lg:overflow-hidden">
           <div className="flex shrink-0 items-center gap-2">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400/25 via-cyan-500/15 to-emerald-400/25 ring-1 ring-white/15 shadow-[0_0_14px_rgba(56,189,248,0.16)]">
               <Music className="h-4 w-4 text-emerald-300" />
@@ -239,7 +239,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
               e.currentTarget.blur();
               onOpenSongLibrary();
             }}
-            className="group flex min-w-0 max-w-[220px] flex-1 items-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1 text-left transition hover:border-sky-400/40 hover:bg-white/[0.08]"
+            className="group flex w-[160px] shrink-0 items-center gap-2 overflow-hidden rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1 text-left transition hover:border-sky-400/40 hover:bg-white/[0.08] sm:w-[190px] lg:w-auto lg:min-w-0 lg:max-w-[220px] lg:flex-1"
             title={`${song.title} · ${effectiveBpm} BPM — Open Song Library`}
           >
             <ListMusic className="h-3.5 w-3.5 shrink-0 text-sky-400 transition group-hover:text-emerald-300" />
@@ -315,7 +315,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             </button>
 
             {tempoPopoverOpen && (
-              <div className="absolute left-1/2 top-10 z-50 w-60 -translate-x-1/2 rounded-2xl border border-white/15 bg-[#0e1526]/96 p-3.5 shadow-2xl backdrop-blur-xl">
+              <div className="fixed left-1/2 top-[58px] z-50 w-60 -translate-x-1/2 rounded-2xl border border-white/15 bg-[#0e1526]/96 p-3.5 shadow-2xl backdrop-blur-xl lg:absolute lg:top-10">
                 <div className="mb-2.5 flex items-center justify-between text-xs">
                   <span className="font-medium text-slate-300">Playback Speed</span>
                   <span className="font-mono font-semibold text-sky-300">
@@ -463,7 +463,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
             </button>
 
             {settingsOpen && (
-              <div className="absolute right-0 top-10 z-50 w-72 rounded-2xl border border-white/15 bg-[#0d1424]/96 p-4 shadow-2xl backdrop-blur-xl">
+              <div className="fixed right-3 top-[58px] z-50 max-h-[calc(100dvh-72px)] w-72 overflow-y-auto rounded-2xl border border-white/15 bg-[#0d1424]/96 p-4 shadow-2xl backdrop-blur-xl lg:absolute lg:right-0 lg:top-10">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
                     Sound & Stage
@@ -668,7 +668,7 @@ export const TopTransportBar: React.FC<TopTransportBarProps> = ({
       </div>
 
       {/* ROW 2: Slim Full-Width Synthesia Timeline Scrubber Strip (24px) */}
-      <div className="relative flex h-[24px] w-full items-center gap-2.5 border-t border-white/[0.06] bg-[#070b15]/88 px-3">
+      <div className="relative flex h-[24px] w-full items-center gap-2.5 border-t border-white/[0.06] bg-[#070b15]/88 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))]">
         <span className="w-8 shrink-0 text-right font-mono text-[10px] tabular-nums text-slate-300">
           {formatTime(currentTime)}
         </span>

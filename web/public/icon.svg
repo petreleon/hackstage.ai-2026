@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#11182b" />
+      <stop offset="100%" stop-color="#07090f" />
+    </linearGradient>
+    <linearGradient id="cyanBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+    <linearGradient id="emeraldBar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6ee7b7" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="100%" stop-color="#cbd5e1" />
+    </linearGradient>
+    <linearGradient id="ivoryGlowCyan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#bae6fd" />
+    </linearGradient>
+    <linearGradient id="ivoryGlowEmerald" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="100%" stop-color="#a7f3d0" />
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Obsidian studio rounded base -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <rect x="10" y="10" width="492" height="492" rx="104" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="3" />
+
+  <!-- Subtle 4-dot A4 fiducial accents -->
+  <circle cx="56" cy="56" r="7" fill="#34d399" opacity="0.8" />
+  <circle cx="456" cy="56" r="7" fill="#34d399" opacity="0.8" />
+  <circle cx="56" cy="456" r="7" fill="#38bdf8" opacity="0.7" />
+  <circle cx="456" cy="456" r="7" fill="#38bdf8" opacity="0.7" />
+
+  <!-- Falling Synthesia note bars -->
+  <g filter="url(#glow)">
+    <rect x="86" y="138" width="52" height="120" rx="14" fill="url(#cyanBar)" />
+    <rect x="164" y="76" width="52" height="106" rx="14" fill="url(#cyanBar)" opacity="0.88" />
+    <rect x="260" y="108" width="52" height="150" rx="14" fill="url(#emeraldBar)" />
+    <rect x="342" y="68" width="52" height="118" rx="14" fill="url(#emeraldBar)" opacity="0.92" />
+  </g>
+
+  <!-- Glowing strike line -->
+  <rect x="64" y="274" width="384" height="5" rx="2.5" fill="#38bdf8" opacity="0.85" filter="url(#glow)" />
+
+  <!-- 5-key compact Synthesia keyboard silhouette -->
+  <g transform="translate(68, 286)">
+    <!-- White keys -->
+    <rect x="0" y="0" width="70" height="150" rx="10" fill="url(#ivoryGlowCyan)" stroke="#0f172a" stroke-width="4" />
+    <rect x="76" y="0" width="70" height="150" rx="10" fill="url(#ivory)" stroke="#0f172a" stroke-width="4" />
+    <rect x="152" y="0" width="70" height="150" rx="10" fill="url(#ivoryGlowEmerald)" stroke="#0f172a" stroke-width="4" />
+    <rect x="228" y="0" width="70" height="150" rx="10" fill="url(#ivory)" stroke="#0f172a" stroke-width="4" />
+    <rect x="304" y="0" width="70" height="150" rx="10" fill="url(#ivory)" stroke="#0f172a" stroke-width="4" />
+
+    <!-- Black keys -->
+    <rect x="48" y="0" width="46" height="92" rx="7" fill="#0b1020" stroke="#334155" stroke-width="2.5" />
+    <rect x="124" y="0" width="46" height="92" rx="7" fill="#0b1020" stroke="#334155" stroke-width="2.5" />
+    <rect x="276" y="0" width="46" height="92" rx="7" fill="#0b1020" stroke="#334155" stroke-width="2.5" />
+  </g>
+</svg>

@@ -83,9 +83,12 @@ export const App: React.FC = () => {
   const [showFingerNumbers, setShowFingerNumbers] = useState<boolean>(true);
   const [showPcShortcuts, setShowPcShortcuts] = useState<boolean>(false);
 
-  // Drawers & overlays (Paper Piano A4 HUD open by default for immediate live camera view)
+  // Drawers & overlays (open by default on desktop; collapsed on compact mobile viewports for an unobstructed stage)
   const [libraryOpen, setLibraryOpen] = useState<boolean>(false);
-  const [paperHudOpen, setPaperHudOpen] = useState<boolean>(true);
+  const [paperHudOpen, setPaperHudOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    return !(window.innerWidth < 900 || window.innerHeight < 520);
+  });
   const [exited, setExited] = useState<boolean>(false);
   const [paperStatus, setPaperStatus] = useState<PaperStatus>(() =>
     createInitialSimulatedStatus(DEFAULT_PAPER_WS_URL)
@@ -284,7 +287,22 @@ export const App: React.FC = () => {
     });
   }, [clearAllHeldKeys, releaseKeyHeld, setKeyHeld, syncSnapshotNow]);
 
-  // Wire PaperPianoBridge + Demo Simulator + Web MIDI API (StrictMode-safe lifecycle)
+  // One-time iOS Safari Web Audio unlock on first touch/pointer gesture anywhere
+  useEffect(() => {
+    const unlockAudio = () => {
+      void pianoSynth.ensureResumed();
+      window.removeEventListener('touchstart', unlockAudio);
+      window.removeEventListener('pointerdown', unlockAudio);
+    };
+    window.addEventListener('touchstart', unlockAudio, { passive: true });
+    window.addEventListener('pointerdown', unlockAudio, { passive: true });
+    return () => {
+      window.removeEventListener('touchstart', unlockAudio);
+      window.removeEventListener('pointerdown', unlockAudio);
+    };
+  }, []);
+
+  // Wire PaperPianoBridge + Auto-Connect Live Backend (with silent Simulator fallback) + Web MIDI API
   useEffect(() => {
     const bridge = new PaperPianoBridge(
       {
@@ -641,7 +659,7 @@ export const App: React.FC = () => {
       : undefined;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#07090f] text-slate-100">
+    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#07090f] text-slate-100">
       {/* Top Synthesia Transport & Control Bar */}
       <TopTransportBar
         song={activeSong}
@@ -725,7 +743,7 @@ export const App: React.FC = () => {
           snapshot.playMode !== 'freeplay' && (
             <div
               className={`pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center px-4 transition-[padding] duration-200 ${
-                paperHudOpen ? 'pr-[348px]' : ''
+                paperHudOpen ? 'pr-[264px] sm:pr-[348px]' : ''
               }`}
             >
               <div className="max-w-[360px] truncate rounded-full border border-emerald-400/30 bg-[#091121]/85 px-4 py-1 text-xs font-medium tracking-wide text-emerald-200 shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-md">
@@ -748,8 +766,8 @@ export const App: React.FC = () => {
         />
       </main>
 
-      {/* Bottom 25-Key F3–F5 A4 Piano Keyboard (exact 1:1 width with FallingNotesCanvas) */}
-      <footer className="relative h-[25vh] min-h-[156px] max-h-[228px] w-full shrink-0 border-t border-white/10 bg-[#06080f]">
+      {/* Bottom 25-Key F3–F5 A4 Piano Keyboard (exact 1:1 width with FallingNotesCanvas, iOS touch-safe) */}
+      <footer className="relative h-[28dvh] min-h-[108px] max-h-[220px] w-full shrink-0 touch-none border-t border-white/10 bg-[#06080f] pb-[env(safe-area-inset-bottom)]">
         <PianoKeyboard
           activeKeys={activeKeys}
           waitingMidis={snapshot.waitingMidis}

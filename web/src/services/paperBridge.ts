@@ -33,7 +33,37 @@ export interface PaperBridgeCallbacks {
   onMidiDevicesChange?: (deviceNames: string[]) => void;
 }
 
-export const DEFAULT_PAPER_WS_URL = 'ws://localhost:8765';
+export function getDefaultPaperWsUrl(): string {
+  if (typeof window !== 'undefined' && window.location.hostname) {
+    return `ws://${window.location.hostname}:8765`;
+  }
+  return 'ws://localhost:8765';
+}
+
+export const DEFAULT_PAPER_WS_URL = getDefaultPaperWsUrl();
+
+/**
+ * Rewrite localhost/127.0.0.1 backend URLs (such as MJPEG videoUrl or /shutdown)
+ * to match the current LAN hostname when accessed from an iPhone/iPad over Wi-Fi.
+ */
+export function resolveLanUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  if (typeof window === 'undefined') return rawUrl;
+  const pageHost = window.location.hostname;
+  if (!pageHost || pageHost === 'localhost' || pageHost === '127.0.0.1' || pageHost === '::1') {
+    return rawUrl;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+      parsed.hostname = pageHost;
+      return parsed.toString();
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
 
 // Canonical A4 landscape reference page dimensions (matches HACKA_2/piano_geometry.py)
 const PAGE_W_MM = 297.0;
@@ -567,22 +597,34 @@ export class PaperPianoBridge {
   }
 
   private deriveHttpShutdownUrl(): string | null {
-    if (this.status.videoUrl) {
+    const resolvedVideo = resolveLanUrl(this.status.videoUrl);
+    if (resolvedVideo) {
       try {
-        const parsed = new URL(this.status.videoUrl);
+        const parsed = new URL(resolvedVideo);
         return `${parsed.origin}/shutdown`;
       } catch {
         // Fall through to WS URL derivation
       }
     }
     try {
-      const wsParsed = new URL(this.status.wsUrl || DEFAULT_PAPER_WS_URL);
+      const fallbackUrl = getDefaultPaperWsUrl();
+      const wsParsed = new URL(this.status.wsUrl || fallbackUrl);
       const proto = wsParsed.protocol === 'wss:' ? 'https:' : 'http:';
       const wsPort = wsParsed.port ? Number(wsParsed.port) : 8765;
       const httpPort = Number.isFinite(wsPort) && wsPort > 0 ? wsPort + 1 : 8766;
-      return `${proto}//${wsParsed.hostname}:${httpPort}/shutdown`;
+      const host =
+        (wsParsed.hostname === 'localhost' || wsParsed.hostname === '127.0.0.1') &&
+        typeof window !== 'undefined' &&
+        window.location.hostname
+          ? window.location.hostname
+          : wsParsed.hostname;
+      return `${proto}//${host}:${httpPort}/shutdown`;
     } catch {
-      return 'http://localhost:8766/shutdown';
+      const host =
+        typeof window !== 'undefined' && window.location.hostname
+          ? window.location.hostname
+          : 'localhost';
+      return `http://${host}:8766/shutdown`;
     }
   }
 
@@ -973,7 +1015,8 @@ export class PaperPianoBridge {
             : typeof msg.dark_mode_boost === 'boolean'
               ? msg.dark_mode_boost
               : this.status.darkModeBoost,
-        videoUrl: videoUrlRaw !== undefined ? videoUrlRaw : this.status.videoUrl ?? null,
+        videoUrl:
+          videoUrlRaw !== undefined ? resolveLanUrl(videoUrlRaw) : this.status.videoUrl ?? null,
         sourceMode: sourceModeRaw ?? this.status.sourceMode ?? 'camera',
         bendSim: bendSimRaw !== undefined ? normalizeBendSim(bendSimRaw) : this.status.bendSim ?? 'none',
         shadowModel:

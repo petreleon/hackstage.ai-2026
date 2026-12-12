@@ -306,8 +306,8 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
 
   return (
     <section
-      className={`pointer-events-auto absolute right-3 top-3 z-30 flex max-h-[calc(100%-24px)] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0a101f]/94 shadow-[0_18px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl transition-[width] duration-200 ${
-        expanded ? 'w-[520px] max-w-[calc(100vw-1.5rem)]' : 'w-[320px]'
+      className={`pointer-events-auto absolute right-2 top-2 z-30 flex max-h-[calc(100%-16px)] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0a101f]/94 shadow-[0_18px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl transition-[width] duration-200 sm:right-3 sm:top-3 sm:max-h-[calc(100%-24px)] ${
+        expanded ? 'w-[min(520px,calc(100vw-1rem))]' : 'w-[252px] sm:w-[320px]'
       }`}
       aria-label="Paper Piano A4 Vision HUD"
     >
@@ -838,8 +838,8 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
         </div>
 
         {/* ONE Compact Bottom Action Bar: Rec + Stop + Controls + Connect/Disconnect */}
-        <div className="flex items-center justify-between gap-1.5 border-t border-white/10 bg-[#080d19]/92 px-2.5 py-2">
-          <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex items-center justify-between gap-1 border-t border-white/10 bg-[#080d19]/92 px-2 py-1.5 sm:gap-1.5 sm:px-2.5 sm:py-2">
+          <div className="flex min-w-0 items-center gap-1 sm:gap-1.5">
             {isWsConnected ? (
               <>
                 <button
@@ -849,7 +849,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                     setDismissedSavedDir(null);
                     onSendCommand('start_recording');
                   }}
-                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-[10.5px] font-semibold transition ${
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[10px] font-semibold transition sm:px-2.5 sm:text-[10.5px] ${
                     isRecording
                       ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/55 shadow-[0_0_12px_rgba(244,63,94,0.3)]'
                       : 'bg-rose-500/18 text-rose-200 ring-1 ring-rose-400/45 hover:bg-rose-500/30 hover:text-white'
@@ -869,7 +869,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
                   type="button"
                   disabled={!isRecording}
                   onClick={() => onSendCommand('stop_recording')}
-                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-[10.5px] font-semibold transition ${
+                  className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[10px] font-semibold transition sm:px-2.5 sm:text-[10.5px] ${
                     isRecording
                       ? 'bg-rose-600 text-white ring-1 ring-rose-300/70 shadow-[0_0_14px_rgba(244,63,94,0.5)] hover:bg-rose-500'
                       : 'bg-white/[0.04] text-slate-500 ring-1 ring-white/10 cursor-not-allowed'
@@ -885,7 +885,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
               <button
                 type="button"
                 onClick={() => onConnect(urlInput)}
-                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-sky-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-sky-200 ring-1 ring-sky-400/40 transition hover:bg-sky-500/30"
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-sky-500/20 px-2 py-1 text-[10px] font-semibold text-sky-200 ring-1 ring-sky-400/40 transition hover:bg-sky-500/30 sm:px-2.5 sm:text-[10.5px]"
                 title={`Connect to ${urlInput}`}
               >
                 <Wifi className="h-3 w-3" />
@@ -899,7 +899,7 @@ export const PaperCamHud: React.FC<PaperCamHudProps> = ({
             <button
               type="button"
               onClick={() => setControlsOpen((v) => !v)}
-              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition ${
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-1.5 py-1 text-[10px] font-semibold transition sm:px-2 sm:text-[10.5px] ${
                 controlsOpen
                   ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
                   : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
