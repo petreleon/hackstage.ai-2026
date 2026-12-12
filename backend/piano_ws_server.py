@@ -60,7 +60,7 @@ _FINGER_TIP_DIP_IDX: Dict[int, Tuple[int, int]] = {
 
 
 def _open_webcam(index: int = 0) -> Optional[cv2.VideoCapture]:
-    """Open live webcam at 1280x720 MJPG requesting 60 FPS (AVFoundation on macOS)."""
+    """Open live webcam at 1280x720 MJPG 30 FPS (AVFoundation on macOS)."""
     cap: Optional[cv2.VideoCapture] = None
     if sys.platform == "darwin":
         cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
@@ -76,7 +76,7 @@ def _open_webcam(index: int = 0) -> Optional[cv2.VideoCapture]:
         (cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),
         (cv2.CAP_PROP_FRAME_WIDTH, 1280),
         (cv2.CAP_PROP_FRAME_HEIGHT, 720),
-        (cv2.CAP_PROP_FPS, 60),
+        (cv2.CAP_PROP_FPS, 30),
     ):
         try:
             cap.set(prop, val)
