@@ -1,14 +1,14 @@
 {
-  "version": "BentContactShadowNet-v2.2-colab-a100",
-  "architecture": "BentContactShadowNet",
-  "params": 195202,
+  "version": "BentContactShadowNet-v3.0-colab-a100",
+  "architecture": "BentContactShadowNet-v3.0",
+  "params": 314626,
   "device": "NVIDIA A100-SXM4-40GB",
   "tf_device": "/GPU:0",
   "tf_version": "2.21.0",
-  "trained_at_utc": "2026-12-12T14:59:37Z",
-  "train_wall_seconds": 454.63,
-  "total_wall_seconds": 639.09,
-  "best_epoch": 14,
+  "trained_at_utc": "2026-12-12T22:14:59Z",
+  "train_wall_seconds": 648.12,
+  "total_wall_seconds": 954.42,
+  "best_epoch": 16,
   "ema_used": true,
   "epochs": 40,
   "dataset_source": "/content/drive/MyDrive/piano_v8/real_train_v80.npz",
@@ -27,15 +27,22 @@
     "session_20261202_1815",
     "session_20261212_145311_full_unseen"
   ],
-  "train_samples": 15844,
-  "train_pos": 4016,
-  "train_neg": 11828,
+  "train_samples": 14302,
+  "train_pos": 3168,
+  "train_neg": 11134,
   "val_samples_flat": 1020,
   "val_samples_arch": 1020,
-  "val_samples_stage_blue": 455,
-  "temperature": 0.85,
-  "logit_bias": 0.2,
-  "threshold": 0.5,
+  "val_samples_stage_blue": 745,
+  "temperature": 0.45,
+  "logit_bias": -0.1,
+  "threshold": 0.485,
+  "temperature_white": 0.45,
+  "logit_bias_white": -0.25,
+  "threshold_white": 0.41,
+  "temperature_black": 0.45,
+  "logit_bias_black": 0.3,
+  "threshold_black": 0.525,
+  "dark_key_phys_threshold": 0.5,
   "channel_names": [
     "r_norm",
     "g_norm",
@@ -67,83 +74,83 @@
   ],
   "val_metrics": {
     "combined_flat_and_arch": {
-      "auroc": 0.9806,
-      "f1": 0.8369,
-      "precision": 0.8506,
-      "recall": 0.8235,
-      "hover_fpr": 0.0362,
-      "accuracy": 0.9358
+      "auroc": 0.9958,
+      "f1": 0.9282,
+      "precision": 0.9065,
+      "recall": 0.951,
+      "hover_fpr": 0.0245,
+      "accuracy": 0.9706
     },
     "flat": {
-      "auroc": 0.979,
-      "f1": 0.8229,
-      "precision": 0.8376,
-      "recall": 0.8088,
-      "hover_fpr": 0.0392,
-      "accuracy": 0.9304
+      "auroc": 0.9943,
+      "f1": 0.9147,
+      "precision": 0.8853,
+      "recall": 0.9461,
+      "hover_fpr": 0.0306,
+      "accuracy": 0.9647
     },
     "bent_arch": {
-      "auroc": 0.982,
-      "f1": 0.8507,
-      "precision": 0.8636,
-      "recall": 0.8382,
-      "hover_fpr": 0.0331,
-      "accuracy": 0.9412
+      "auroc": 0.9974,
+      "f1": 0.942,
+      "precision": 0.9286,
+      "recall": 0.9559,
+      "hover_fpr": 0.0184,
+      "accuracy": 0.9765
     },
     "int8_flat": {
-      "auroc": 0.9786,
-      "f1": 0.8241,
-      "precision": 0.8454,
-      "recall": 0.8039,
-      "hover_fpr": 0.0368,
-      "accuracy": 0.9314
+      "auroc": 0.9946,
+      "f1": 0.9151,
+      "precision": 0.8818,
+      "recall": 0.951,
+      "hover_fpr": 0.0319,
+      "accuracy": 0.9647
     },
     "int8_bent_arch": {
-      "auroc": 0.9816,
-      "f1": 0.8485,
-      "precision": 0.875,
-      "recall": 0.8235,
-      "hover_fpr": 0.0294,
-      "accuracy": 0.9412
+      "auroc": 0.9976,
+      "f1": 0.9372,
+      "precision": 0.9238,
+      "recall": 0.951,
+      "hover_fpr": 0.0196,
+      "accuracy": 0.9745
     },
     "stage_blue": {
-      "auroc": 0.9108,
-      "f1": 0.7222,
-      "precision": 0.7761,
-      "recall": 0.6753,
-      "hover_fpr": 0.0997,
-      "accuracy": 0.8242
+      "auroc": 0.8975,
+      "f1": 0.7161,
+      "precision": 0.7655,
+      "recall": 0.6727,
+      "hover_fpr": 0.0586,
+      "accuracy": 0.8819
     },
     "stage_blue_int8": {
-      "auroc": 0.9108,
-      "f1": 0.6904,
-      "precision": 0.7638,
-      "recall": 0.6299,
-      "hover_fpr": 0.0997,
-      "accuracy": 0.8088
+      "auroc": 0.8976,
+      "f1": 0.7097,
+      "precision": 0.7586,
+      "recall": 0.6667,
+      "hover_fpr": 0.0603,
+      "accuracy": 0.8792
     },
     "white_keys": {
-      "auroc": 0.9697,
-      "f1": 0.7956,
-      "precision": 0.7826,
-      "recall": 0.809,
-      "hover_fpr": 0.0474,
-      "accuracy": 0.9276
+      "auroc": 0.9802,
+      "f1": 0.8653,
+      "precision": 0.8457,
+      "recall": 0.8858,
+      "hover_fpr": 0.0311,
+      "accuracy": 0.9555
     },
     "black_keys": {
-      "auroc": 0.9622,
-      "f1": 0.8283,
-      "precision": 0.9441,
-      "recall": 0.7379,
-      "hover_fpr": 0.0367,
-      "accuracy": 0.8603
+      "auroc": 0.9396,
+      "f1": 0.8808,
+      "precision": 0.9188,
+      "recall": 0.8458,
+      "hover_fpr": 0.0462,
+      "accuracy": 0.9125
     },
-    "shadow_mask_peak_touch": 0.1138,
-    "shadow_mask_peak_hover": 0.0477
+    "shadow_mask_peak_touch": 0.0015,
+    "shadow_mask_peak_hover": 0.0002
   },
   "export": {
-    "fp32_bytes": 780336,
-    "int8_bytes": 286112,
+    "fp32_bytes": 1284384,
+    "int8_bytes": 493824,
     "int8_quant_mode": "full_int8_float_io",
     "inputs": [
       {
