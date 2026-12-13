@@ -1,0 +1,105 @@
+{
+  "model_name": "FingerStabilizerNet",
+  "model_version": "FingerStabilizerNet-v2.1-attn-colab-a100",
+  "window_len": 8,
+  "num_features": 10,
+  "white_w_u": 0.06339622641509433,
+  "white_w_v": 0.09438202247191012,
+  "max_corr_kw": 1.5,
+  "param_count": 54607,
+  "tflite_bytes": 232576,
+  "tflite_ops": [
+    "ADD",
+    "CONCATENATION",
+    "CONV_2D",
+    "DELEGATE",
+    "FULLY_CONNECTED",
+    "MEAN",
+    "MUL",
+    "PACK",
+    "PAD",
+    "RESHAPE",
+    "SHAPE",
+    "SOFTMAX",
+    "STRIDED_SLICE"
+  ],
+  "parity_max_abs_diff": 7.62939453125e-06,
+  "cpu_latency_ms": 0.0283,
+  "synth_val_metrics": {
+    "stat_rms_raw_kw": 0.22146234180015165,
+    "stat_rms_nn_kw": 0.056445373235155395,
+    "stat_rms_reduction": 0.7451242826372175,
+    "stationary_auroc": 0.9995304689599256,
+    "jump_mae_kw": 0.04334222934445794,
+    "outlier_rejection": 0.8213108970235068,
+    "balanced_score": 0.8315725896712471
+  },
+  "real_val_metrics": {
+    "stat_rms_raw_kw": 0.03665809248081852,
+    "stat_rms_nn_kw": 0.026610558296480378,
+    "stat_rms_reduction": 0.2740877526454916,
+    "stationary_auroc": 1.0,
+    "jump_mae_kw": 0.0,
+    "outlier_rejection": 0.0,
+    "balanced_score": 0.545930713425922
+  },
+  "real_extraction": {
+    "sessions": {
+      "session_20261212_145311": {
+        "total_frames": 691,
+        "locked_frames": 267,
+        "detections": 209,
+        "fps": 13.0
+      },
+      "session_20261212_163636": {
+        "total_frames": 1172,
+        "locked_frames": 581,
+        "detections": 89,
+        "fps": 22.0
+      }
+    },
+    "num_tracks": 10,
+    "total_obs": 188,
+    "empirical_stationary_std_u_kw": 0.006203441647812724,
+    "empirical_stationary_std_v_kw": 0.011226087808609009
+  },
+  "real_e2e_benchmark": {
+    "hold_frames": 89,
+    "raw_rms_kw": 0.03000671072295057,
+    "nn_rms_kw": 0.01589130733538952,
+    "real_nn_rms_reduction": 0.47040822027736995,
+    "stab_rms_kw": 0.029324126292601945,
+    "real_rms_reduction": 0.022747725888747662,
+    "raw_quiver_px": 1.4420883094053214,
+    "stab_quiver_px": 0.2262882046366902,
+    "real_quiver_reduction": 0.8430829768462618,
+    "raw_hold_key_flips": 0,
+    "stab_hold_key_flips": 0,
+    "mean_move_lag_kw": 0.03818839847440788
+  },
+  "synth_e2e_benchmark": {
+    "raw_rms_kw": 0.12793476099627848,
+    "stab_rms_kw": 0.02545373036798199,
+    "rms_reduction": 0.8010413262997191,
+    "quiver_reduction": 0.9593201398948977,
+    "post_jump_lag_kw": 0.02465206119599742
+  },
+  "acceptance_gates": {
+    "real_hold_frames >= 50": true,
+    "synth_8f_stat_rms_reduction >= 0.62": true,
+    "synth_e2e_rms_reduction >= 0.75": true,
+    "synth_e2e_quiver_reduction >= 0.80": true,
+    "synth_e2e_post_jump_lag_kw <= 0.15": true,
+    "stationary_auroc >= 0.96": true,
+    "jump_mae_kw <= 0.12": true,
+    "outlier_rejection >= 0.60": true,
+    "real_nn_rms_reduction >= 0.25": true,
+    "real_e2e_quiver_reduction >= 0.72": true,
+    "real_e2e_stab_rms_kw <= 0.045": true,
+    "real_hold_flips_reduced_or_zero": true,
+    "parity_max_abs_diff < 1e-4": true,
+    "zero_flex_ops": true,
+    "cpu_latency_ms < 0.5": true
+  },
+  "acceptance_passed": true
+}
