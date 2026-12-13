@@ -747,24 +747,32 @@ def generate_synthetic_dataset(
             w_pos = 1.6
 
         elif reg == 2:
-            # Fast intentional jump occurring in recent 1..3 frames (must NOT lag!)
-            jump_frames = int(rng.integers(1, 4))
-            du_kw = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.65, 4.5))
-            dv_kw = float(rng.normal(0.0, 0.75))
-            start_idx = WINDOW_LEN - jump_frames
-            for t in range(start_idx, WINDOW_LEN):
-                frac = float(t - start_idx + 1) / float(jump_frames)
-                clean_u[t] = u0 + frac * du_kw * WHITE_W_U
-                clean_v[t] = v0 + frac * dv_kw * WHITE_W_V
+            # Fast intentional jump in recent 1..3 frames (must track with ZERO lag!)
+            mode_r = float(rng.random())
+            du_kw = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.75, 4.5))
+            dv_kw = float(rng.normal(0.0, 0.70))
+            if mode_r < 0.35:
+                # 2-frame step jump already holding on the new key at [t-1, t]
+                clean_u[WINDOW_LEN - 2 :] = u0 + du_kw * WHITE_W_U
+                clean_v[WINDOW_LEN - 2 :] = v0 + dv_kw * WHITE_W_V
+            else:
+                jump_frames = int(rng.integers(1, 4))
+                if jump_frames == 1 and abs(du_kw) < 1.05:
+                    du_kw = math.copysign(float(rng.uniform(1.05, 4.2)), du_kw)
+                start_idx = WINDOW_LEN - jump_frames
+                for t in range(start_idx, WINDOW_LEN):
+                    frac = float(t - start_idx + 1) / float(jump_frames)
+                    clean_u[t] = u0 + frac * du_kw * WHITE_W_U
+                    clean_v[t] = v0 + frac * dv_kw * WHITE_W_V
             clean_sh[:] = rng.uniform(0.02, 0.25)
-            sig_u = float(rng.uniform(0.02, 0.06))
-            sig_v = float(rng.uniform(0.02, 0.055))
+            sig_u = float(rng.uniform(0.015, 0.055))
+            sig_v = float(rng.uniform(0.015, 0.050))
             is_stat = 0.0
-            w_pos = 1.5
+            w_pos = 1.8
 
         elif reg == 3:
-            # Landed at new key 2..5 frames ago and holding still now
-            settled_len = int(rng.integers(2, 6))
+            # Landed at new key 3..5 frames ago (only stationary once settled >= 4 frames)
+            settled_len = int(rng.integers(3, 6))
             jump_idx = WINDOW_LEN - settled_len
             du_kw = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.7, 4.0))
             dv_kw = float(rng.normal(0.0, 0.55))
@@ -772,10 +780,10 @@ def generate_synthetic_dataset(
             clean_v[:jump_idx] = v0 - dv_kw * WHITE_W_V
             clean_sh[:jump_idx] = rng.uniform(0.04, 0.22)
             clean_sh[jump_idx:] = rng.uniform(0.68, 0.95) if rng.random() > 0.35 else rng.uniform(0.05, 0.25)
-            sig_u = float(rng.uniform(0.025, 0.10))
-            sig_v = float(rng.uniform(0.020, 0.085))
-            is_stat = 1.0 if settled_len >= 2 else 0.0
-            w_pos = 1.4
+            sig_u = float(rng.uniform(0.020, 0.095))
+            sig_v = float(rng.uniform(0.020, 0.080))
+            is_stat = 1.0 if settled_len >= 4 else 0.0
+            w_pos = 1.6
 
         elif reg == 4:
             # Smooth glissando / continuous slide
@@ -789,10 +797,10 @@ def generate_synthetic_dataset(
             sig_u = float(rng.uniform(0.02, 0.065))
             sig_v = float(rng.uniform(0.02, 0.055))
             is_stat = 0.0
-            w_pos = 1.3
+            w_pos = 1.4
 
         else:
-            # Regime 5: Stationary hold with 1-2 frame huge outlier spike (75% on last frame!)
+            # Regime 5: Stationary hold with isolated 1-frame outlier spike (never a coherent 2-frame key step)
             clean_sh[:] = rng.uniform(0.70, 0.95) if rng.random() > 0.3 else rng.uniform(0.04, 0.20)
             sig_u = float(rng.uniform(0.008, 0.085))
             sig_v = float(rng.uniform(0.008, 0.075))
@@ -813,10 +821,12 @@ def generate_synthetic_dataset(
         raw_v = clean_v + noise_v
         if reg == 5:
             spike_pos = WINDOW_LEN - 1 if rng.random() < 0.75 else WINDOW_LEN - 2
-            raw_u[spike_pos] += float(rng.choice([-1.0, 1.0]) * rng.uniform(0.25, 1.30)) * WHITE_W_U
-            raw_v[spike_pos] += float(rng.normal(0.0, 0.32)) * WHITE_W_V
-            if rng.random() < 0.25 and spike_pos > 1:
-                raw_u[spike_pos - 1] += float(rng.choice([-1.0, 1.0]) * rng.uniform(0.25, 0.85)) * WHITE_W_U
+            spike_dir = float(rng.choice([-1.0, 1.0]))
+            raw_u[spike_pos] += spike_dir * float(rng.uniform(0.22, 0.92)) * WHITE_W_U
+            raw_v[spike_pos] += float(rng.normal(0.0, 0.28)) * WHITE_W_V
+            if rng.random() < 0.25 and spike_pos >= 3:
+                # Non-adjacent secondary blip in past
+                raw_u[spike_pos - 2] += (-spike_dir) * float(rng.uniform(0.22, 0.75)) * WHITE_W_U
 
         sh_noise = rng.normal(0.0, 0.06, size=WINDOW_LEN)
         raw_sh = np.clip(clean_sh + sh_noise, 0.0, 1.0)
@@ -1376,6 +1386,7 @@ def main() -> int:
         "synth_8f_stat_rms_reduction >= 0.62": m_synth["stat_rms_reduction"] >= 0.62,
         "synth_e2e_rms_reduction >= 0.75": synth_e2e["rms_reduction"] >= 0.75,
         "synth_e2e_quiver_reduction >= 0.80": synth_e2e["quiver_reduction"] >= 0.80,
+        "synth_e2e_post_jump_lag_kw <= 0.15": synth_e2e["post_jump_lag_kw"] <= 0.15,
         "stationary_auroc >= 0.96": m_synth["stationary_auroc"] >= 0.96,
         "jump_mae_kw <= 0.12": m_synth["jump_mae_kw"] <= 0.12,
         "outlier_rejection >= 0.60": m_synth["outlier_rejection"] >= 0.60,
