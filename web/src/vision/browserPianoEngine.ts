@@ -162,6 +162,26 @@ function pickRecorderMimeType(): string | undefined {
   return undefined;
 }
 
+async function persistLocalRecording(
+  session: string,
+  file: string,
+  body: Blob | string
+): Promise<boolean> {
+  if (typeof fetch !== 'function') return false;
+  try {
+    const res = await fetch(
+      `/__recordings/save?session=${encodeURIComponent(session)}&file=${encodeURIComponent(file)}`,
+      {
+        method: 'POST',
+        body,
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export class BrowserPianoEngine {
   private callbacks: BrowserPianoEngineCallbacks;
   private pageTracker = new ClientPageTracker();
@@ -207,8 +227,10 @@ export class BrowserPianoEngine {
   // Client-side MediaRecorder state
   private mediaRecorder: MediaRecorder | null = null;
   private recordedChunks: Blob[] = [];
+  private recEvents: string[] = [];
   private recStartMs = 0;
   private recFrames = 0;
+  private activeRecSession: string | null = null;
   private activeRecName: string | null = null;
   private lastRecName: string | null = null;
   private disposed = false;
@@ -534,12 +556,16 @@ export class BrowserPianoEngine {
         : new MediaRecorder(stream);
 
       const ext = mimeType && mimeType.includes('mp4') ? 'mp4' : 'webm';
+      const sessionId = `browser_session_${formatRecTimestamp()}`;
+      const videoFile = `raw_cam.${ext}`;
       const filename = `papersynthesia-browser-rec-${formatRecTimestamp()}.${ext}`;
 
       this.recordedChunks = [];
+      this.recEvents = [];
       this.recStartMs = performance.now();
       this.recFrames = 0;
-      this.activeRecName = filename;
+      this.activeRecSession = sessionId;
+      this.activeRecName = `recordings/${sessionId}`;
       this.mediaRecorder = recorder;
 
       recorder.ondataavailable = (ev: BlobEvent) => {
@@ -550,40 +576,54 @@ export class BrowserPianoEngine {
 
       recorder.onstop = () => {
         const chunks = this.recordedChunks;
+        const events = this.recEvents;
+        const recSession = this.activeRecSession ?? sessionId;
         this.recordedChunks = [];
-        const savedName = this.activeRecName ?? 'papersynthesia-browser-rec.webm';
+        this.recEvents = [];
+        this.activeRecSession = null;
         this.activeRecName = null;
         this.mediaRecorder = null;
 
-        if (chunks.length > 0 && typeof document !== 'undefined' && typeof URL !== 'undefined') {
-          const blob = new Blob(chunks, { type: mimeType ?? 'video/webm' });
-          const blobUrl = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = blobUrl;
-          a.download = savedName;
-          a.style.display = 'none';
-          document.body.appendChild(a);
-          a.click();
-          if (typeof window !== 'undefined') {
-            window.setTimeout(() => {
-              a.remove();
-              URL.revokeObjectURL(blobUrl);
-            }, 1500);
-          } else {
-            a.remove();
-            URL.revokeObjectURL(blobUrl);
+        void (async () => {
+          let savedLabel = `recordings/${recSession}`;
+          if (chunks.length > 0) {
+            const blob = new Blob(chunks, { type: mimeType ?? 'video/webm' });
+            const savedLocal = await persistLocalRecording(recSession, videoFile, blob);
+            if (savedLocal) {
+              if (events.length > 0) {
+                await persistLocalRecording(recSession, 'events.jsonl', `${events.join('\n')}\n`);
+              }
+            } else if (typeof document !== 'undefined' && typeof URL !== 'undefined') {
+              const blobUrl = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = blobUrl;
+              a.download = filename;
+              a.style.display = 'none';
+              document.body.appendChild(a);
+              a.click();
+              if (typeof window !== 'undefined') {
+                window.setTimeout(() => {
+                  a.remove();
+                  URL.revokeObjectURL(blobUrl);
+                }, 1500);
+              } else {
+                a.remove();
+                URL.revokeObjectURL(blobUrl);
+              }
+              savedLabel = filename;
+            }
+            this.lastRecName = savedLabel;
           }
-          this.lastRecName = savedName;
-        }
 
-        this.emitStatus({
-          ...this.lastStatus,
-          recording: false,
-          recordingDurationSec: 0,
-          recordingFrames: 0,
-          recordingDir: null,
-          lastRecordingDir: this.lastRecName,
-        });
+          this.emitStatus({
+            ...this.lastStatus,
+            recording: false,
+            recordingDurationSec: 0,
+            recordingFrames: 0,
+            recordingDir: null,
+            lastRecordingDir: this.lastRecName,
+          });
+        })();
       };
 
       recorder.start(250);
@@ -592,7 +632,7 @@ export class BrowserPianoEngine {
         recording: true,
         recordingDurationSec: 0,
         recordingFrames: 0,
-        recordingDir: filename,
+        recordingDir: this.activeRecName,
       });
       return true;
     } catch {
@@ -704,6 +744,9 @@ export class BrowserPianoEngine {
     );
 
     this.scheduleNextFrame(token);
+    if (typeof __APP_AUTO_RECORD__ !== 'undefined' && __APP_AUTO_RECORD__) {
+      this.startRecording();
+    }
   }
 
   private scheduleNextFrame(token: number): void {
@@ -728,6 +771,9 @@ export class BrowserPianoEngine {
       nowMs - this.lastInferMs < TARGET_FRAME_INTERVAL_MS
     ) {
       this.scheduleNextFrame(token);
+    if (typeof __APP_AUTO_RECORD__ !== 'undefined' && __APP_AUTO_RECORD__) {
+      this.startRecording();
+    }
       return;
     }
 
@@ -1092,14 +1138,6 @@ export class BrowserPianoEngine {
         this.fpsWindowStartMs = nowMs;
       }
 
-      const isRecording = Boolean(this.mediaRecorder && this.mediaRecorder.state === 'recording');
-      if (isRecording) {
-        this.recFrames += 1;
-      }
-      const recDurationSec = isRecording
-        ? Number((Math.max(0, nowMs - this.recStartMs) / 1000).toFixed(1))
-        : 0;
-
       let lockState: PaperLockState = 'SEARCHING';
       if (
         page.status === '4/4' ||
@@ -1111,6 +1149,39 @@ export class BrowserPianoEngine {
       } else if (page.status === 'HOLD') {
         lockState = 'HOLD';
       }
+
+      const isRecording = Boolean(this.mediaRecorder && this.mediaRecorder.state === 'recording');
+      if (isRecording) {
+        this.recFrames += 1;
+        if (this.recEvents.length < 18000) {
+          this.recEvents.push(
+            JSON.stringify({
+              frame: this.totalFrames,
+              t_s: Number((Math.max(0, nowMs - this.recStartMs) / 1000).toFixed(4)),
+              page_status: lockState,
+              keys_locked: keysRes.keysLocked,
+              bend_max_px: Number(keysRes.bendMaxPx.toFixed(2)),
+              is_bent: keysRes.isBent,
+              active_midis: activeFingers
+                .filter((f) => f.pressed && f.midi !== undefined)
+                .map((f) => f.midi),
+              fingers: activeFingers.map((f) => ({
+                id: f.id,
+                u: f.u,
+                v: f.v,
+                xNorm: f.xNorm,
+                yNorm: f.yNorm,
+                pressed: f.pressed,
+                midi: f.midi,
+                shadow_prob: f.shadowProb,
+              })),
+            })
+          );
+        }
+      }
+      const recDurationSec = isRecording
+        ? Number((Math.max(0, nowMs - this.recStartMs) / 1000).toFixed(1))
+        : 0;
 
       const avgShadowLatencyMs =
         shadowCount > 0
@@ -1157,6 +1228,9 @@ export class BrowserPianoEngine {
       }
     } finally {
       this.scheduleNextFrame(token);
+    if (typeof __APP_AUTO_RECORD__ !== 'undefined' && __APP_AUTO_RECORD__) {
+      this.startRecording();
+    }
     }
   }
 

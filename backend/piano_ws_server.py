@@ -779,6 +779,7 @@ class PianoVisionPipeline:
         shadow_model_path: Optional[Path] = None,
         shadow_int8: bool = False,
         recordings_dir: Path = DEFAULT_RECORDINGS_DIR,
+        auto_record: bool = False,
         localize_width: int = 960,
         public_host: str = "localhost",
         http_port: int = 8766,
@@ -800,6 +801,7 @@ class PianoVisionPipeline:
         self.shadow_model_path = shadow_model_path.resolve() if shadow_model_path is not None else None
         self.shadow_int8 = bool(shadow_int8)
         self.recordings_dir = recordings_dir.resolve()
+        self.auto_record = bool(auto_record)
         self.localize_width = max(0, int(localize_width))
         self.video_url = f"http://{public_host}:{int(http_port)}/video"
         self.jpeg_quality = max(40, min(95, int(jpeg_quality)))
@@ -1395,6 +1397,18 @@ class PianoVisionPipeline:
 
     def _run_loop(self) -> None:
         self._open_source(self._source_mode)
+        if self.auto_record and self._capture_error is None:
+            fps_est = float(self._video_fps) if self._source_mode == "video" and self._video_fps > 0 else 20.0
+            rel_dir = self._recorder.start(
+                self.recordings_dir,
+                fps_est,
+                key_tracker=self._key_tracker,
+            )
+            print(f"[piano_ws_server] --record active: auto-recording -> {rel_dir} ({fps_est:.1f} FPS)")
+            rec_tel = self._recorder.telemetry()
+            with self._health_lock:
+                self._health.update(rec_tel)
+            self.transport.update_health(self.get_health())
         last_placeholder_t = 0.0
         pending_force_status = False
 
@@ -2127,6 +2141,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=f"Output directory for live session recordings (default: {DEFAULT_RECORDINGS_DIR})",
     )
     parser.add_argument(
+        "--record",
+        action="store_true",
+        help="Automatically start session recording (raw_cam.mp4, overlay_cam.mp4, events.jsonl) on launch",
+    )
+    parser.add_argument(
         "--localize-width",
         type=int,
         default=960,
@@ -2285,6 +2304,7 @@ async def _run_server(args: argparse.Namespace) -> int:
         shadow_model_path=args.shadow_model,
         shadow_int8=args.shadow_int8,
         recordings_dir=args.recordings_dir,
+        auto_record=args.record,
         localize_width=args.localize_width,
         public_host=args.public_host,
         http_port=args.http_port,
