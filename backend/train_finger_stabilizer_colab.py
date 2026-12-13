@@ -58,7 +58,7 @@ from backend.individual_key_tracker import (  # noqa: E402
     WHITE_W_U as IKT_WHITE_W_U,
 )
 
-MODEL_VERSION = "FingerStabilizerNet-v1.0-colab-a100"
+MODEL_VERSION = "FingerStabilizerNet-v2.0-attn-colab-a100"
 RECT_W = 256
 RECT_H = 192
 RECT_U_MIN = -0.15
@@ -365,11 +365,13 @@ def extract_real_tracks(
         last_seen_frame: Dict[int, int] = {}
         sess_frames = 0
         sess_dets = 0
+        last_H_norm: Optional[np.ndarray] = None
+        missed_H = 0
 
         def flush_slot(sid: int) -> None:
             buf = active_buffers.pop(sid, None)
             last_seen_frame.pop(sid, None)
-            if buf and len(buf["u"]) >= 12:
+            if buf and len(buf["u"]) >= 8:
                 all_tracks.append(
                     {
                         "session": np.array(sess_name),
@@ -401,6 +403,13 @@ def extract_real_tracks(
 
             kres = ikt.update(frame_bgr, None)
             H_norm = _recover_homography_from_keys(kres)
+            if H_norm is not None:
+                last_H_norm = H_norm
+                missed_H = 0
+            elif last_H_norm is not None and missed_H < 15:
+                H_norm = last_H_norm
+                missed_H += 1
+
             if H_norm is not None:
                 sess_frames += 1
                 H_dst_to_src = H_norm @ CANON_NORM_FROM_RECT
@@ -577,19 +586,15 @@ def _compute_real_track_teachers(tr: Dict[str, np.ndarray]) -> Tuple[np.ndarray,
 def build_real_windows(
     tracks: List[Dict[str, np.ndarray]],
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Convert real tracks into strictly non-overlapping temporal-block train/val sets."""
+    """Convert real tracks into strictly non-overlapping train/val sets."""
     X_tr, Y_tr, X_va, Y_va = [], [], [], []
-    gap = 20
+    gap = 16
 
     for ti, tr in enumerate(tracks):
         n = len(tr["u"])
-        if n < 16:
+        if n < 8:
             continue
         u_clean, v_clean, is_stat, sh_clean = _compute_real_track_teachers(tr)
-
-        # Deterministic temporal block split per track (first ~75% train, 20-frame gap, last ~25% val)
-        split_t = int(round(n * 0.72))
-        val_start = split_t + gap
 
         obs_list = [
             FingerObservation(
@@ -604,9 +609,23 @@ def build_real_windows(
             for k in range(n)
         ]
 
-        for t in range(4, n - 4):
-            in_train = t < split_t
-            in_val = t >= val_start
+        if n >= 28:
+            split_t = int(round((n - gap) * 0.72))
+            val_start = split_t + gap
+        else:
+            split_t = -1
+            val_start = -1
+        short_to_val = (ti % 4) == 3
+
+        t_lo = 2 if n < 16 else 4
+        t_hi = n - 2 if n < 16 else n - 4
+        for t in range(t_lo, t_hi):
+            if split_t >= 0:
+                in_train = t < split_t
+                in_val = t >= val_start
+            else:
+                in_train = not short_to_val
+                in_val = short_to_val
             if not (in_train or in_val):
                 continue
             stat_lbl = is_stat[t]
@@ -688,16 +707,20 @@ def generate_synthetic_dataset(
         w_pos = 1.5
 
         if reg == 0:
-            # Stationary hold with imperceptible micro-drift
-            drift_u = float(rng.normal(0.0, 0.008)) * WHITE_W_U
-            drift_v = float(rng.normal(0.0, 0.006)) * WHITE_W_V
+            # Stationary hold across BOTH quiet (0.004-0.03 kw) and noisy (0.03-0.145 kw) webcam regimes
+            drift_u = float(rng.normal(0.0, 0.005)) * WHITE_W_U
+            drift_v = float(rng.normal(0.0, 0.004)) * WHITE_W_V
             idx = np.arange(WINDOW_LEN, dtype=np.float64) - (WINDOW_LEN - 1)
             clean_u += idx * drift_u
             clean_v += idx * drift_v
             sh_level = float(rng.choice([rng.uniform(0.02, 0.18), rng.uniform(0.75, 0.96)]))
             clean_sh[:] = sh_level
-            sig_u = float(rng.uniform(0.025, max(0.145, base_sig_u * 1.8)))
-            sig_v = float(rng.uniform(0.020, max(0.115, base_sig_v * 1.8)))
+            if rng.random() < 0.35:
+                sig_u = float(rng.uniform(0.004, 0.030))
+                sig_v = float(rng.uniform(0.004, 0.025))
+            else:
+                sig_u = float(rng.uniform(0.030, max(0.145, base_sig_u * 1.8)))
+                sig_v = float(rng.uniform(0.025, max(0.115, base_sig_v * 1.8)))
             is_stat = 1.0
             w_pos = 1.7
 
@@ -705,7 +728,7 @@ def generate_synthetic_dataset(
             # Stationary tap-in-place (small v press deflection + contact transition)
             tap_t = int(rng.integers(2, WINDOW_LEN))
             pressing = bool(rng.integers(0, 2))
-            v_delta = float(rng.uniform(0.05, 0.16)) * WHITE_W_V
+            v_delta = float(rng.uniform(0.04, 0.14)) * WHITE_W_V
             if pressing:
                 clean_v[tap_t:] += v_delta
                 clean_sh[:tap_t] = rng.uniform(0.03, 0.22)
@@ -714,8 +737,12 @@ def generate_synthetic_dataset(
                 clean_v[:tap_t] += v_delta
                 clean_sh[:tap_t] = rng.uniform(0.72, 0.96)
                 clean_sh[tap_t:] = rng.uniform(0.03, 0.22)
-            sig_u = float(rng.uniform(0.035, 0.12))
-            sig_v = float(rng.uniform(0.030, 0.10))
+            if rng.random() < 0.35:
+                sig_u = float(rng.uniform(0.005, 0.030))
+                sig_v = float(rng.uniform(0.005, 0.025))
+            else:
+                sig_u = float(rng.uniform(0.030, 0.12))
+                sig_v = float(rng.uniform(0.025, 0.10))
             is_stat = 1.0
             w_pos = 1.6
 
@@ -765,31 +792,31 @@ def generate_synthetic_dataset(
             w_pos = 1.3
 
         else:
-            # Regime 5: Stationary hold with 1-2 frame huge outlier spike (including on last frame!)
+            # Regime 5: Stationary hold with 1-2 frame huge outlier spike (75% on last frame!)
             clean_sh[:] = rng.uniform(0.70, 0.95) if rng.random() > 0.3 else rng.uniform(0.04, 0.20)
-            sig_u = float(rng.uniform(0.03, 0.10))
-            sig_v = float(rng.uniform(0.025, 0.085))
+            sig_u = float(rng.uniform(0.008, 0.085))
+            sig_v = float(rng.uniform(0.008, 0.075))
             is_stat = 1.0
-            w_pos = 2.0
+            w_pos = 2.5
 
-        # Add detection noise + hand micro-tremor + occasional shadow flicker
+        # Add detection noise + hand micro-tremor (scaled consistently with sig_u!) + occasional shadow flicker
         noise_u = rng.normal(0.0, sig_u * WHITE_W_U, size=WINDOW_LEN)
         noise_v = rng.normal(0.0, sig_v * WHITE_W_V, size=WINDOW_LEN)
-        if reg in (0, 1, 5) and rng.random() < 0.45:
+        if reg in (0, 1, 5) and sig_u >= 0.025 and rng.random() < 0.40:
             # 6-9 Hz tiny physiological tremor
             phase = float(rng.uniform(0.0, 2.0 * math.pi))
-            amp_u = float(rng.uniform(0.015, 0.06)) * WHITE_W_U
+            amp_u = float(rng.uniform(0.015, 0.055)) * WHITE_W_U
             ts = np.arange(WINDOW_LEN, dtype=np.float64) * dt_base
             noise_u += amp_u * np.sin(2.0 * math.pi * rng.uniform(5.5, 9.5) * ts + phase)
 
         raw_u = clean_u + noise_u
         raw_v = clean_v + noise_v
         if reg == 5:
-            spike_pos = int(rng.choice([WINDOW_LEN - 1, WINDOW_LEN - 2]))
-            raw_u[spike_pos] += float(rng.choice([-1.0, 1.0]) * rng.uniform(0.32, 1.25)) * WHITE_W_U
-            raw_v[spike_pos] += float(rng.normal(0.0, 0.35)) * WHITE_W_V
-            if rng.random() < 0.35 and spike_pos > 1:
-                raw_u[spike_pos - 1] += float(rng.choice([-1.0, 1.0]) * rng.uniform(0.30, 0.90)) * WHITE_W_U
+            spike_pos = WINDOW_LEN - 1 if rng.random() < 0.75 else WINDOW_LEN - 2
+            raw_u[spike_pos] += float(rng.choice([-1.0, 1.0]) * rng.uniform(0.25, 1.30)) * WHITE_W_U
+            raw_v[spike_pos] += float(rng.normal(0.0, 0.32)) * WHITE_W_V
+            if rng.random() < 0.25 and spike_pos > 1:
+                raw_u[spike_pos - 1] += float(rng.choice([-1.0, 1.0]) * rng.uniform(0.25, 0.85)) * WHITE_W_U
 
         sh_noise = rng.normal(0.0, 0.06, size=WINDOW_LEN)
         raw_sh = np.clip(clean_sh + sh_noise, 0.0, 1.0)
@@ -833,13 +860,29 @@ def generate_synthetic_dataset(
 
 
 def build_finger_stabilizer_model() -> Any:
-    """Build pure-XNNPACK causal TCN `[1, 8, 10] -> [1, 4]`."""
+    """Build Zero-Bias Temporal Attention Causal TCN `[1, 8, 10] -> [1, 4]` (pure XNNPACK ops)."""
     import tensorflow as tf  # type: ignore
 
     layers = tf.keras.layers
     inp = layers.Input(shape=(WINDOW_LEN, NUM_FEATURES), dtype="float32", name="finger_seq")
-    x = layers.Reshape((WINDOW_LEN, 1, NUM_FEATURES), name="seq_2d")(inp)
-    x = layers.Conv2D(32, (1, 1), padding="valid", activation="relu", name="stem")(x)
+    x2d = layers.Reshape((WINDOW_LEN, 1, NUM_FEATURES), name="seq_2d")(inp)
+
+    # Exact relative-offset extractor scaled by WINDOW_LEN / MAX_CORR_KW
+    # Zero bias guaranteed mathematically when input frames are constant (rel_u = rel_v = 0).
+    w_rel = np.zeros((1, 1, NUM_FEATURES, 2), dtype=np.float32)
+    w_rel[0, 0, 0, 0] = float(WINDOW_LEN) / float(MAX_CORR_KW)
+    w_rel[0, 0, 1, 1] = float(WINDOW_LEN) / float(MAX_CORR_KW)
+    rel_uv_x8 = layers.Conv2D(
+        2,
+        (1, 1),
+        padding="valid",
+        use_bias=False,
+        trainable=False,
+        kernel_initializer=tf.keras.initializers.Constant(w_rel),
+        name="extract_rel_uv_x8",
+    )(x2d)
+
+    x = layers.Conv2D(32, (1, 1), padding="valid", activation="relu", name="stem")(x2d)
 
     # Block 1 (32 ch)
     h = layers.ZeroPadding2D(((2, 0), (0, 0)), name="b1_pad1")(x)
@@ -863,13 +906,21 @@ def build_finger_stabilizer_model() -> Any:
     h = layers.Conv2D(48, (3, 1), padding="valid", activation=None, name="b3_c2")(h)
     x = layers.ReLU(name="b3_out")(layers.Add(name="b3_add")([x, h]))
 
-    f = layers.Flatten(name="flat")(x)
-    f = layers.Dense(64, activation="relu", name="fc1")(f)
-    f = layers.Dropout(0.10, name="drop")(f)
-    f = layers.Dense(32, activation="relu", name="fc2")(f)
+    # Temporal attention weights over the 8 causal frames -> convex weighted sum of rel_uv
+    attn_h = layers.Conv2D(24, (1, 1), padding="valid", activation="relu", name="attn_h")(x)
+    attn_logits = layers.Conv2D(1, (1, 1), padding="valid", activation=None, name="attn_logits")(attn_h)
+    attn_flat = layers.Reshape((WINDOW_LEN,), name="attn_flat")(attn_logits)
+    attn_w = layers.Softmax(axis=-1, name="attn_softmax")(attn_flat)
+    attn_w_4d = layers.Reshape((WINDOW_LEN, 1, 1), name="attn_w_4d")(attn_w)
+    weighted_uv = layers.Multiply(name="weighted_rel_uv")([rel_uv_x8, attn_w_4d])
+    pos_corr = layers.GlobalAveragePooling2D(name="pos_corr")(weighted_uv)
 
-    pos_corr = layers.Dense(2, activation="tanh", name="pos_corr")(f)
+    # Stationary & contact classification head
+    f = layers.Flatten(name="flat")(x)
+    f = layers.Dense(48, activation="relu", name="fc1")(f)
+    f = layers.Dense(24, activation="relu", name="fc2")(f)
     gate_logits = layers.Dense(2, activation=None, name="gate_logits")(f)
+
     out = layers.Concatenate(axis=-1, name="stab_out")([pos_corr, gate_logits])
     return tf.keras.Model(inputs=inp, outputs=out, name="FingerStabilizerNet")
 
@@ -1058,6 +1109,12 @@ def main() -> int:
     args = parser.parse_args()
 
     import tensorflow as tf  # type: ignore
+
+    # Disable TF32 on A100 tensor cores so GPU FP32 predictions match CPU TFLite identically
+    try:
+        tf.config.experimental.enable_tensor_float_32_execution(False)
+    except Exception:
+        pass
 
     np.random.seed(args.seed)
     tf.random.set_seed(args.seed)
