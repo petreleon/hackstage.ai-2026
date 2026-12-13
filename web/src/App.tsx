@@ -248,6 +248,14 @@ export const App: React.FC = () => {
         pianoSynth.noteOff(note.midi, 'auto');
         releaseKeyHeld(note.midi, 'auto');
       },
+      onPracticeNoteMatched: (note, velocity) => {
+        if (note.chordMidis && note.chordMidis.length > 0) {
+          pianoSynth.playGuidedChord(note.midi, note.chordMidis, velocity, note.duration);
+        }
+        if (note.segStartSec !== undefined && note.segEndSec !== undefined) {
+          pianoSynth.backingPlaySegment(note.segStartSec, note.segEndSec);
+        }
+      },
       onHitFeedback: (fb) => {
         // Normalize timestamp to Date.now() so StageOverlay TTL animation aligns cleanly
         const normalized: HitFeedback = {
@@ -271,6 +279,11 @@ export const App: React.FC = () => {
       },
     });
   }, [clearAllHeldKeys, releaseKeyHeld, setKeyHeld, syncSnapshotNow]);
+
+  // Load optional Wait-for-You backing stems for the active song (no-op if assets absent)
+  useEffect(() => {
+    void pianoSynth.loadBackingTracks(activeSong.backingInstUrl, activeSong.backingVoxUrl);
+  }, [activeSong]);
 
   // One-time iOS Safari Web Audio unlock on first touch/pointer gesture anywhere
   useEffect(() => {
@@ -415,6 +428,7 @@ export const App: React.FC = () => {
     const current = engine.getSnapshot();
     const nextPlaying = !current.isPlaying;
     if (!nextPlaying) {
+      pianoSynth.stopGuidedAccompaniment();
       pianoSynth.stopAll();
       clearAllHeldKeys('auto');
     }
@@ -452,6 +466,7 @@ export const App: React.FC = () => {
   const handleSeek = useCallback(
     (timeSec: number) => {
       setCompletionReward(null);
+      pianoSynth.stopGuidedAccompaniment();
       clearAllHeldKeys('auto');
       engineRef.current!.seek(timeSec);
       syncSnapshotNow();

@@ -125,6 +125,18 @@ export class WebPianoSynth {
   private sustain = false;
   private voices: ActiveVoice[] = [];
 
+  // Follow-the-Glow chord accompaniment + Wait-for-You backing stem mixer (from piano-tests/synth.py)
+  private guidedChordTimers: number[] = [];
+  private backingInstBuffer: AudioBuffer | null = null;
+  private backingVoxBuffer: AudioBuffer | null = null;
+  private backingVoxGain: GainNode | null = null;
+  private backingMasterGain: GainNode | null = null;
+  private backingInstSrc: AudioBufferSourceNode | null = null;
+  private backingVoxSrc: AudioBufferSourceNode | null = null;
+  private backingStopTimer: number | null = null;
+  private backingVocalsEnabled = true;
+  private backingLoadedKey: string | null = null;
+
   private initAudioGraph(): AudioContext | null {
     if (this.ctx) {
       return this.ctx;
@@ -421,11 +433,251 @@ export class WebPianoSynth {
   }
 
   stopAll(): void {
+    this.stopGuidedAccompaniment();
     const current = [...this.voices];
     for (const v of current) {
       this.releaseVoice(v, 0.03, true);
     }
     this.voices = [];
+  }
+
+  hasBackingTracks(): boolean {
+    return this.backingInstBuffer !== null;
+  }
+
+  setBackingVocalsEnabled(enabled: boolean): void {
+    this.backingVocalsEnabled = Boolean(enabled);
+    if (this.ctx && this.backingVoxGain) {
+      const now = this.ctx.currentTime;
+      this.backingVoxGain.gain.cancelScheduledValues(now);
+      this.backingVoxGain.gain.setTargetAtTime(
+        this.backingVocalsEnabled ? 0.68 : 0.0,
+        now,
+        0.03
+      );
+    }
+  }
+
+  async loadBackingTracks(instUrl?: string, voxUrl?: string): Promise<boolean> {
+    if (!instUrl) {
+      this.backingInstBuffer = null;
+      this.backingVoxBuffer = null;
+      this.backingLoadedKey = null;
+      return false;
+    }
+    const key = `${instUrl}|${voxUrl ?? ''}`;
+    if (this.backingLoadedKey === key && this.backingInstBuffer) {
+      return true;
+    }
+    const ctx = this.initAudioGraph();
+    if (!ctx || typeof fetch !== 'function') {
+      return false;
+    }
+
+    const fetchDecode = async (url: string): Promise<AudioBuffer | null> => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const buf = await res.arrayBuffer();
+        return await ctx.decodeAudioData(buf);
+      } catch {
+        return null;
+      }
+    };
+
+    const [instBuf, voxBuf] = await Promise.all([
+      fetchDecode(instUrl),
+      voxUrl ? fetchDecode(voxUrl) : Promise.resolve(null),
+    ]);
+
+    if (!instBuf) {
+      this.backingInstBuffer = null;
+      this.backingVoxBuffer = null;
+      this.backingLoadedKey = null;
+      return false;
+    }
+
+    this.backingInstBuffer = instBuf;
+    this.backingVoxBuffer = voxBuf;
+    this.backingLoadedKey = key;
+    return true;
+  }
+
+  backingStop(): void {
+    if (this.backingStopTimer !== null) {
+      window.clearTimeout(this.backingStopTimer);
+      this.backingStopTimer = null;
+    }
+    const ctx = this.ctx;
+    if (ctx && this.backingMasterGain) {
+      const now = ctx.currentTime;
+      try {
+        this.backingMasterGain.gain.cancelScheduledValues(now);
+        this.backingMasterGain.gain.setValueAtTime(
+          Math.max(0.0001, this.backingMasterGain.gain.value),
+          now
+        );
+        this.backingMasterGain.gain.linearRampToValueAtTime(0.0, now + 0.03);
+      } catch {
+        // Ignore ramp error
+      }
+    }
+    const stopNode = (node: AudioBufferSourceNode | null) => {
+      if (!node) return;
+      try {
+        node.stop((ctx?.currentTime ?? 0) + 0.035);
+      } catch {
+        // Already stopped
+      }
+    };
+    stopNode(this.backingInstSrc);
+    stopNode(this.backingVoxSrc);
+    this.backingInstSrc = null;
+    this.backingVoxSrc = null;
+  }
+
+  backingPlaySegment(startSec: number, endSec: number): void {
+    const ctx = this.initAudioGraph();
+    if (!ctx || !this.masterGain || !this.backingInstBuffer) {
+      return;
+    }
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+
+    this.backingStop();
+
+    const safeStart = Math.max(0, Math.min(startSec, Math.max(0, this.backingInstBuffer.duration - 0.05)));
+    const safeEnd = Math.max(safeStart + 0.1, Math.min(endSec, this.backingInstBuffer.duration));
+    const segDur = safeEnd - safeStart;
+    if (segDur <= 0.05) return;
+
+    const master = ctx.createGain();
+    const instGain = ctx.createGain();
+    const voxGain = ctx.createGain();
+    instGain.gain.value = 0.78;
+    voxGain.gain.value = this.backingVocalsEnabled ? 0.68 : 0.0;
+
+    const now = ctx.currentTime;
+    master.gain.setValueAtTime(0.0001, now);
+    master.gain.linearRampToValueAtTime(1.0, now + 0.018);
+    const fadeOutStart = Math.max(now + 0.02, now + segDur - 0.035);
+    master.gain.setValueAtTime(1.0, fadeOutStart);
+    master.gain.linearRampToValueAtTime(0.0001, now + segDur);
+
+    instGain.connect(master);
+    voxGain.connect(master);
+    master.connect(this.masterGain);
+
+    const instSrc = ctx.createBufferSource();
+    instSrc.buffer = this.backingInstBuffer;
+    instSrc.connect(instGain);
+    instSrc.start(now, safeStart, segDur + 0.02);
+
+    let voxSrc: AudioBufferSourceNode | null = null;
+    if (this.backingVoxBuffer) {
+      voxSrc = ctx.createBufferSource();
+      voxSrc.buffer = this.backingVoxBuffer;
+      voxSrc.connect(voxGain);
+      const voxStart = Math.min(safeStart, Math.max(0, this.backingVoxBuffer.duration - 0.05));
+      voxSrc.start(now, voxStart, segDur + 0.02);
+    }
+
+    this.backingMasterGain = master;
+    this.backingVoxGain = voxGain;
+    this.backingInstSrc = instSrc;
+    this.backingVoxSrc = voxSrc;
+
+    this.backingStopTimer = window.setTimeout(() => {
+      this.backingStopTimer = null;
+      if (this.backingInstSrc === instSrc) {
+        this.backingInstSrc = null;
+        this.backingVoxSrc = null;
+      }
+      try {
+        master.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    }, Math.ceil((segDur + 0.1) * 1000));
+  }
+
+  private clearGuidedTimers(): void {
+    for (const id of this.guidedChordTimers) {
+      window.clearTimeout(id);
+    }
+    this.guidedChordTimers = [];
+  }
+
+  stopGuidedAccompaniment(): void {
+    this.clearGuidedTimers();
+    for (const v of this.voices) {
+      if (v.sourceId === 'guided-chord' && !v.released) {
+        this.releaseVoice(v, 0.05);
+      }
+    }
+    this.backingStop();
+  }
+
+  playGuidedChord(
+    triggerMidi: number,
+    chordMidis: readonly number[],
+    velocity = 0.85,
+    durationSec = 0.95
+  ): void {
+    if (!Number.isFinite(triggerMidi) || chordMidis.length === 0) {
+      return;
+    }
+    this.clearGuidedTimers();
+    for (const v of this.voices) {
+      if (v.sourceId === 'guided-chord' && v.midi !== triggerMidi && !v.released) {
+        this.releaseVoice(v, 0.045);
+      }
+    }
+
+    const chordVel = clamp(velocity * 0.82, 0.52, 0.84);
+    const companionNotes: number[] = [];
+    for (const k of chordMidis) {
+      if (k !== triggerMidi && !companionNotes.includes(k)) {
+        companionNotes.push(k);
+      }
+    }
+
+    // Play chord voicing matching ~/code/piano-tests/piano_demo.py + gentle bass octave when stems absent
+    companionNotes.forEach((k, idx) => {
+      const delayMs = idx * 18;
+      const t = window.setTimeout(() => {
+        this.noteOn(k, chordVel, 'guided-chord');
+      }, delayMs);
+      this.guidedChordTimers.push(t);
+    });
+
+    if (!this.hasBackingTracks()) {
+      const bassMidi = Math.max(36, triggerMidi - 12);
+      const bassTimer = window.setTimeout(() => {
+        this.noteOn(bassMidi, clamp(chordVel * 0.88, 0.45, 0.78), 'guided-chord');
+      }, 10);
+      this.guidedChordTimers.push(bassTimer);
+
+      if (durationSec >= 0.75) {
+        const pulseDelayMs = Math.round(clamp(durationSec * 480, 320, 620));
+        const pulseTimer = window.setTimeout(() => {
+          for (const k of companionNotes) {
+            this.noteOn(k, clamp(chordVel * 0.58, 0.32, 0.58), 'guided-chord');
+          }
+        }, pulseDelayMs);
+        this.guidedChordTimers.push(pulseTimer);
+      }
+    }
+
+    const releaseDelayMs = Math.max(260, Math.round(durationSec * 1000));
+    const relTimer = window.setTimeout(() => {
+      for (const k of companionNotes) {
+        this.noteOff(k, 'guided-chord');
+      }
+      this.noteOff(Math.max(36, triggerMidi - 12), 'guided-chord');
+    }, releaseDelayMs);
+    this.guidedChordTimers.push(relTimer);
   }
 
   setVolume(v: number): void {

@@ -12,6 +12,7 @@ import type {
 export interface PlaybackEngineCallbacks {
   onAutoNoteOn?: (note: SongNote) => void;
   onAutoNoteOff?: (note: SongNote) => void;
+  onPracticeNoteMatched?: (note: SongNote, velocity: number) => void;
   onHitFeedback?: (fb: HitFeedback) => void;
   onSongComplete?: (stats: ScoreStats) => void;
   onMetronomeTick?: (accent: boolean) => void;
@@ -44,6 +45,7 @@ function clamp(v: number, min: number, max: number): number {
 export class PlaybackEngine {
   public onAutoNoteOn?: (note: SongNote) => void;
   public onAutoNoteOff?: (note: SongNote) => void;
+  public onPracticeNoteMatched?: (note: SongNote, velocity: number) => void;
   public onHitFeedback?: (fb: HitFeedback) => void;
   public onSongComplete?: (stats: ScoreStats) => void;
   public onMetronomeTick?: (accent: boolean) => void;
@@ -84,6 +86,7 @@ export class PlaybackEngine {
   setCallbacks(callbacks: PlaybackEngineCallbacks): void {
     this.onAutoNoteOn = callbacks.onAutoNoteOn;
     this.onAutoNoteOff = callbacks.onAutoNoteOff;
+    this.onPracticeNoteMatched = callbacks.onPracticeNoteMatched;
     this.onHitFeedback = callbacks.onHitFeedback;
     this.onSongComplete = callbacks.onSongComplete;
     this.onMetronomeTick = callbacks.onMetronomeTick;
@@ -259,11 +262,11 @@ export class PlaybackEngine {
     }
   }
 
-  handleUserNoteOn(midi: number, _velocity = 0.85): void {
+  handleUserNoteOn(midi: number, velocity = 0.85): void {
     if (!this.song) {
       return;
     }
-    this.handlePracticeNoteOn(midi);
+    this.handlePracticeNoteOn(midi, velocity);
   }
 
   handleUserNoteOff(_midi: number): void {
@@ -457,24 +460,45 @@ export class PlaybackEngine {
     return groupNotes.length > 0 ? { groupTime, notes: groupNotes } : null;
   }
 
-  private handlePracticeNoteOn(midi: number): void {
+  private handlePracticeNoteOn(midi: number, velocity: number): void {
     if (!this.song) {
       return;
     }
 
+    // Auto-start guided practice when the user hits the very first song note at idle
+    if (!this.isPlaying && this.currentTime < 0.15 && this.song.notes.length > 0) {
+      const firstNote = this.song.notes.find(
+        (n) => this.isUserControlledHand(n.hand) && !this.satisfiedPracticeIds.has(n.id)
+      );
+      if (firstNote && firstNote.midi === midi) {
+        this.currentTime = firstNote.time;
+        this.processAutoNotes(0, firstNote.time);
+        this.satisfiedPracticeIds.add(firstNote.id);
+        this.isPlaying = true;
+        this.isWaitingForInput = false;
+        this.waitingMidis = [];
+        this.waitingNoteIds = [];
+        this.lastBeatIndex = this.computeBeatIndex(firstNote.time);
+        this.recordHit('perfect', midi);
+        this.onPracticeNoteMatched?.(firstNote, velocity);
+        return;
+      }
+    }
+
     if (this.isWaitingForInput && this.waitingNoteIds.length > 0) {
-      const matchedIds: string[] = [];
+      const matchedNotes: SongNote[] = [];
       for (const id of this.waitingNoteIds) {
         const note = this.song.notes.find((n) => n.id === id);
         if (note && note.midi === midi && !this.satisfiedPracticeIds.has(id)) {
-          matchedIds.push(id);
+          matchedNotes.push(note);
         }
       }
-      if (matchedIds.length > 0) {
-        for (const id of matchedIds) {
-          this.satisfiedPracticeIds.add(id);
+      if (matchedNotes.length > 0) {
+        for (const note of matchedNotes) {
+          this.satisfiedPracticeIds.add(note.id);
         }
         this.recordHit('perfect', midi);
+        this.onPracticeNoteMatched?.(matchedNotes[0], velocity);
 
         this.waitingNoteIds = this.waitingNoteIds.filter((id) => !this.satisfiedPracticeIds.has(id));
         this.waitingMidis = this.extractUniqueMidis(this.waitingNoteIds);
@@ -500,6 +524,7 @@ export class PlaybackEngine {
         ) {
           this.satisfiedPracticeIds.add(note.id);
           this.recordHit('perfect', midi);
+          this.onPracticeNoteMatched?.(note, velocity);
           return;
         }
       }

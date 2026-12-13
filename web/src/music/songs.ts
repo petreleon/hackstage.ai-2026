@@ -15,6 +15,10 @@ interface RawNoteInput {
   hand: Hand;
   finger?: number;
   lyric?: string;
+  chordName?: string;
+  chordMidis?: number[];
+  segStartSec?: number;
+  segEndSec?: number;
 }
 
 function clampToCompactRange(midi: number): number {
@@ -67,6 +71,10 @@ function finalizeSong(
       hand: item.hand,
       ...(item.finger !== undefined ? { finger: item.finger } : {}),
       ...(item.lyric !== undefined ? { lyric: item.lyric } : {}),
+      ...(item.chordName !== undefined ? { chordName: item.chordName } : {}),
+      ...(item.chordMidis !== undefined ? { chordMidis: [...item.chordMidis] } : {}),
+      ...(item.segStartSec !== undefined ? { segStartSec: item.segStartSec } : {}),
+      ...(item.segEndSec !== undefined ? { segEndSec: item.segEndSec } : {}),
     };
     clean.push(note);
     lastByMidi.set(note.midi, note);
@@ -84,8 +92,8 @@ export const DEFAULT_COMPLETION_YOUTUBE_ID = 'SScnajQ3b8g';
 
 // ============================================================================
 // 1. HACKA_2 Guided Song — "O să strig în gura mare" (Alex Stamate)
-// Strictly single-note (monophonic, 1 key at a time) matching HACKA_2/piano_demo.py
-// `GUIDED_SONG_PHRASES` (L591-620): C4 -> D4 -> E4 -> B3 -> C4 -> D4 -> E4 -> B3
+// Matched verbatim to ~/code/piano-tests/piano_demo.py `GUIDED_SONG_PHRASES`:
+//   8 steps: C4(C) -> D4(D) -> E4(Em) -> B3(Bm) -> C4(C) -> D4(D) -> E4(Em) -> B3(B5)
 // ============================================================================
 function buildHacka2GuidedSong(): Song {
   const notes: RawNoteInput[] = [
@@ -97,6 +105,10 @@ function buildHacka2GuidedSong(): Song {
       hand: 'right',
       finger: 2,
       lyric: 'O să strig în gura mare,',
+      chordName: 'C',
+      chordMidis: [60, 64, 67],
+      segStartSec: 0.0,
+      segEndSec: 1.1,
     },
     {
       midi: D4,
@@ -106,6 +118,10 @@ function buildHacka2GuidedSong(): Song {
       hand: 'right',
       finger: 3,
       lyric: 'O să strig în gura mare,',
+      chordName: 'D',
+      chordMidis: [62, 66, 69],
+      segStartSec: 1.1,
+      segEndSec: 2.14,
     },
     {
       midi: E4,
@@ -115,6 +131,10 @@ function buildHacka2GuidedSong(): Song {
       hand: 'right',
       finger: 4,
       lyric: 'ești un nesimțit!',
+      chordName: 'Em',
+      chordMidis: [64, 67, 71],
+      segStartSec: 2.14,
+      segEndSec: 3.12,
     },
     {
       midi: B3,
@@ -124,6 +144,10 @@ function buildHacka2GuidedSong(): Song {
       hand: 'right',
       finger: 1,
       lyric: 'ești un nesimțit!',
+      chordName: 'Bm',
+      chordMidis: [59, 62, 66],
+      segStartSec: 3.12,
+      segEndSec: 4.04,
     },
     {
       midi: C4,
@@ -133,6 +157,10 @@ function buildHacka2GuidedSong(): Song {
       hand: 'right',
       finger: 2,
       lyric: 'Alex Stamate',
+      chordName: 'C',
+      chordMidis: [60, 64, 67],
+      segStartSec: 4.04,
+      segEndSec: 5.1,
     },
     {
       midi: D4,
@@ -142,6 +170,10 @@ function buildHacka2GuidedSong(): Song {
       hand: 'right',
       finger: 3,
       lyric: 'Alex Stamate',
+      chordName: 'D',
+      chordMidis: [62, 66, 69],
+      segStartSec: 5.1,
+      segEndSec: 6.07,
     },
     {
       midi: E4,
@@ -151,6 +183,10 @@ function buildHacka2GuidedSong(): Song {
       hand: 'right',
       finger: 4,
       lyric: 'e tipul care m-a rănit!',
+      chordName: 'Em',
+      chordMidis: [64, 67, 71],
+      segStartSec: 6.07,
+      segEndSec: 7.28,
     },
     {
       midi: B3,
@@ -160,6 +196,10 @@ function buildHacka2GuidedSong(): Song {
       hand: 'right',
       finger: 1,
       lyric: 'e tipul care m-a rănit!',
+      chordName: 'B5',
+      chordMidis: [59, 66, 71],
+      segStartSec: 7.28,
+      segEndSec: 12.0,
     },
   ];
 
@@ -172,9 +212,11 @@ function buildHacka2GuidedSong(): Song {
       bpm: 112,
       timeSignature: [4, 4],
       description:
-        'Single-note guided demo from HACKA_2 (8 steps: C4 → D4 → E4 → B3, one key at a time).',
+        'Single-note guided demo from ~/code/piano-tests (8 steps: C4(C) → D4(D) → E4(Em) → B3(Bm) → C4(C) → D4(D) → E4(Em) → B3(B5)) with full chord & backing accompaniment.',
       source: 'hacka2',
       youtubeVideoId: DEFAULT_COMPLETION_YOUTUBE_ID,
+      backingInstUrl: '/song_assets/alex_stamate_inst.wav',
+      backingVoxUrl: '/song_assets/alex_stamate_vocals.wav',
     },
     notes
   );

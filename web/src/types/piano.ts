@@ -63,6 +63,13 @@ export interface SongNote {
   finger?: number;
   /** Optional syllable or lyric cue displayed on the stage. */
   lyric?: string;
+  /** Optional guided accompaniment chord label (e.g., "C", "Em"). */
+  chordName?: string;
+  /** Accompanying chord MIDI pitches triggered on practice match. */
+  chordMidis?: number[];
+  /** Optional Wait-for-You backing stem segment bounds in seconds. */
+  segStartSec?: number;
+  segEndSec?: number;
 }
 
 /** Complete playable song arrangement constrained to F3–F5 (MIDI 53..77). */
@@ -77,6 +84,8 @@ export interface Song {
   description: string;
   source?: 'hacka2' | 'builtin' | 'midi';
   youtubeVideoId?: string;
+  backingInstUrl?: string;
+  backingVoxUrl?: string;
   notes: SongNote[];
 }
 
