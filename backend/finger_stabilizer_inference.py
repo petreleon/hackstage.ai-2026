@@ -266,15 +266,14 @@ def apply_neural_stationary_lock(
             (u_nn - state.stab_u) / WHITE_W_U,
             (v_nn - state.stab_v) / WHITE_W_V,
         )
-        if p_still >= 0.72 and dist_kw < 0.085:
+        if p_still >= 0.70 and dist_kw < 0.020:
             alpha = 0.0
-        elif p_still >= 0.65 and dist_kw < 0.26:
-            t = (dist_kw - 0.085) / 0.175
-            alpha = _clamp(0.05 + 0.10 * t, 0.04, 0.16)
-        elif p_still >= 0.45 and dist_kw < 0.40:
-            alpha = _clamp(0.22 + 0.48 * (1.0 - p_still) + 0.35 * dist_kw, 0.20, 0.78)
+        elif p_still >= 0.65 and dist_kw < 0.22:
+            alpha = 0.24
+        elif p_still >= 0.45 and dist_kw < 0.38:
+            alpha = _clamp(0.25 + 0.45 * (1.0 - p_still) + 0.30 * dist_kw, 0.22, 0.78)
         else:
-            alpha = _clamp(0.75 + 0.23 * (1.0 - p_still), 0.75, 0.98)
+            alpha = _clamp(0.80 + 0.18 * (1.0 - p_still), 0.80, 0.99)
 
         state.stab_u += alpha * (u_nn - state.stab_u)
         state.stab_v += alpha * (v_nn - state.stab_v)

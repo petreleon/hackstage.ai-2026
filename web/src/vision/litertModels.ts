@@ -970,14 +970,14 @@ export function applyNeuralStationaryLock(
       (vNn - state.stabV) / WHITE_KEY_W_V,
     );
     let alpha: number;
-    if (pStill >= 0.72 && distKw < 0.085) {
+    if (pStill >= 0.70 && distKw < 0.020) {
       alpha = 0.0;
-    } else if (pStill >= 0.65 && distKw < 0.26) {
-      alpha = clamp(0.05 + 0.10 * ((distKw - 0.085) / 0.175), 0.04, 0.16);
-    } else if (pStill >= 0.45 && distKw < 0.40) {
-      alpha = clamp(0.22 + 0.48 * (1.0 - pStill) + 0.35 * distKw, 0.20, 0.78);
+    } else if (pStill >= 0.65 && distKw < 0.22) {
+      alpha = 0.24;
+    } else if (pStill >= 0.45 && distKw < 0.38) {
+      alpha = clamp(0.25 + 0.45 * (1.0 - pStill) + 0.30 * distKw, 0.22, 0.78);
     } else {
-      alpha = clamp(0.75 + 0.23 * (1.0 - pStill), 0.75, 0.98);
+      alpha = clamp(0.80 + 0.18 * (1.0 - pStill), 0.80, 0.99);
     }
 
     state.stabU += alpha * (uNn - state.stabU);
