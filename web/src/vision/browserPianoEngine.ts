@@ -86,7 +86,7 @@ const RECT_U_MIN = -0.15;
 const RECT_U_MAX = 1.15;
 const RECT_V_MIN = -0.22;
 const RECT_V_MAX = 1.22;
-const MAX_WORK_WIDTH = 720;
+const MAX_WORK_WIDTH = 480;
 const TARGET_FRAME_INTERVAL_MS = 32; // ~30 Hz inference loop
 const SLOT_RELEASE_GRACE_MS = 120;
 const HYSTERESIS_BAND = 0.14;
@@ -233,6 +233,8 @@ export class BrowserPianoEngine {
   private activeRecSession: string | null = null;
   private activeRecName: string | null = null;
   private lastRecName: string | null = null;
+  private didAutoStartRecording = false;
+  private lastShadowWarnMs = 0;
   private disposed = false;
 
   constructor(callbacks: BrowserPianoEngineCallbacks) {
@@ -390,6 +392,7 @@ export class BrowserPianoEngine {
   ): Promise<void> {
     if (this.disposed) return;
     const token = ++this.runToken;
+    this.didAutoStartRecording = false;
     this.stopInternal(false);
     this.facingMode = facingMode;
     this.videoEl = videoEl;
@@ -464,6 +467,7 @@ export class BrowserPianoEngine {
   public async startVideoElement(videoEl: HTMLVideoElement): Promise<void> {
     if (this.disposed) return;
     const token = ++this.runToken;
+    this.didAutoStartRecording = false;
     this.stopInternal(false, videoEl);
     this.videoEl = videoEl;
 
@@ -744,7 +748,12 @@ export class BrowserPianoEngine {
     );
 
     this.scheduleNextFrame(token);
-    if (typeof __APP_AUTO_RECORD__ !== 'undefined' && __APP_AUTO_RECORD__) {
+    if (
+      typeof __APP_AUTO_RECORD__ !== 'undefined' &&
+      __APP_AUTO_RECORD__ &&
+      !this.didAutoStartRecording
+    ) {
+      this.didAutoStartRecording = true;
       this.startRecording();
     }
   }
@@ -771,9 +780,6 @@ export class BrowserPianoEngine {
       nowMs - this.lastInferMs < TARGET_FRAME_INTERVAL_MS
     ) {
       this.scheduleNextFrame(token);
-    if (typeof __APP_AUTO_RECORD__ !== 'undefined' && __APP_AUTO_RECORD__) {
-      this.startRecording();
-    }
       return;
     }
 
@@ -802,15 +808,17 @@ export class BrowserPianoEngine {
       const activeFingers: PaperFingerOverlay[] = [];
       let totalShadowMs = 0;
       let shadowCount = 0;
+      let frameBrowserError: string | null = null;
       const seenSlots = new Set<number>();
 
+      const hasLiveKeys = keysRes.keysLocked >= 16 && keysRes.sourceMode !== 'held';
       const activeHNormToCam: Mat3 | null =
-        page.H_normToCam ?? (keysRes.keysLocked >= 16 ? keysRes.H_normToCam ?? null : null);
+        page.H_normToCam ?? (hasLiveKeys ? keysRes.H_normToCam ?? null : null);
 
       const canRunAi =
         Boolean(this.fingerNet && this.shadowNet && S_RECT_TO_NORM) &&
         activeHNormToCam !== null &&
-        (page.status !== 'SEARCHING' || keysRes.keysLocked >= 16);
+        (page.status !== 'SEARCHING' || hasLiveKeys);
 
       if (canRunAi && activeHNormToCam && this.fingerNet && this.shadowNet && S_RECT_TO_NORM) {
         const H_dstToSrc = mul3x3(activeHNormToCam, S_RECT_TO_NORM);
@@ -885,15 +893,29 @@ export class BrowserPianoEngine {
             }
           }
 
-          const shadowPred = await this.shadowNet.predict(
-            rgba,
-            w,
-            h,
-            queryTipPx,
-            queryDipPx,
-            keyQuadPx,
-            det.fingerScalePx
-          );
+          let shadowPred;
+          try {
+            shadowPred = await this.shadowNet.predict(
+              rgba,
+              w,
+              h,
+              queryTipPx,
+              queryDipPx,
+              keyQuadPx,
+              det.fingerScalePx
+            );
+          } catch (shadowErr) {
+            const errMsg =
+              shadowErr instanceof Error && shadowErr.message
+                ? shadowErr.message
+                : 'BentContactShadow inference failed';
+            frameBrowserError = errMsg;
+            if (nowMs - this.lastShadowWarnMs >= 5000) {
+              this.lastShadowWarnMs = nowMs;
+              console.warn('[BrowserPianoEngine] shadowNet.predict failed:', shadowErr);
+            }
+            continue;
+          }
           if (!this.running || this.disposed || token !== this.runToken) return;
 
           if (Number.isFinite(shadowPred.latencyMs)) {
@@ -1143,10 +1165,13 @@ export class BrowserPianoEngine {
         page.status === '4/4' ||
         page.status === '3/4' ||
         page.status === '2/4' ||
-        keysRes.keysLocked >= 16
+        hasLiveKeys
       ) {
         lockState = 'LOCKED';
-      } else if (page.status === 'HOLD') {
+      } else if (
+        page.status === 'HOLD' ||
+        (keysRes.sourceMode === 'held' && keysRes.keysLocked >= 16)
+      ) {
         lockState = 'HOLD';
       }
 
@@ -1207,7 +1232,7 @@ export class BrowserPianoEngine {
         engineMode: 'browser',
         cameraFacing: this.facingMode,
         browserLoading: false,
-        browserError: null,
+        browserError: frameBrowserError,
         bendSim: 'none',
         trackedKeys: keysRes.keys,
         shadowModel: this.shadowNet?.version
@@ -1228,9 +1253,6 @@ export class BrowserPianoEngine {
       }
     } finally {
       this.scheduleNextFrame(token);
-    if (typeof __APP_AUTO_RECORD__ !== 'undefined' && __APP_AUTO_RECORD__) {
-      this.startRecording();
-    }
     }
   }
 

@@ -1,18 +1,19 @@
 {
-  "version": "BentContactShadowNet-v3.1-colab-a100",
-  "architecture": "BentContactShadowNet-v3.1",
+  "version": "BentContactShadowNet-v3.2-diffuse-colab-a100",
+  "architecture": "BentContactShadowNet-v3.2",
   "params": 314626,
   "device": "NVIDIA A100-SXM4-40GB",
   "tf_device": "/GPU:0",
   "tf_version": "2.21.0",
-  "trained_at_utc": "2026-12-12T22:45:09Z",
-  "train_wall_seconds": 648.8,
-  "total_wall_seconds": 701.77,
-  "best_epoch": 11,
-  "ema_used": true,
-  "epochs": 40,
+  "trained_at_utc": "2026-12-13T07:18:34Z",
+  "train_wall_seconds": 469.56,
+  "total_wall_seconds": 595.19,
+  "best_epoch": 17,
+  "ema_used": false,
+  "epochs": 24,
   "dataset_source": "/content/drive/MyDrive/piano_v8/real_train_v80.npz",
   "live_train_session_source": "/content/hackstage/recordings/session_20261212_163636",
+  "diffuse_train_source": "/tmp/rec_083634.webm",
   "stage_session_source": "/content/hackstage/recordings/session_20261212_145311",
   "train_sessions": [
     "session_20261202_1504",
@@ -21,27 +22,30 @@
     "session_20261205_2156_v414",
     "session_20261206_1425_v51",
     "session_blackkeys",
-    "session_20261212_163636"
+    "session_20261212_163636",
+    "browser_session_20261213_083634_train_split"
   ],
   "val_sessions": [
     "session_20261202_1815",
-    "session_20261212_145311_full_unseen"
+    "session_20261212_145311_full_unseen",
+    "browser_session_20261213_083634_val_split"
   ],
-  "train_samples": 14302,
-  "train_pos": 3168,
-  "train_neg": 11134,
+  "train_samples": 15006,
+  "train_pos": 3776,
+  "train_neg": 11230,
   "val_samples_flat": 1020,
   "val_samples_arch": 1020,
   "val_samples_stage_blue": 745,
-  "temperature": 0.28,
-  "logit_bias": 0.15,
-  "threshold": 0.66,
-  "temperature_white": 0.28,
-  "logit_bias_white": 0.1,
-  "threshold_white": 0.62,
-  "temperature_black": 0.36,
-  "logit_bias_black": 0.35,
-  "threshold_black": 0.615,
+  "val_samples_diffuse": 16,
+  "temperature": 0.55,
+  "logit_bias": 1.25,
+  "threshold": 0.49,
+  "temperature_white": 0.55,
+  "logit_bias_white": 1.25,
+  "threshold_white": 0.355,
+  "temperature_black": 0.6,
+  "logit_bias_black": 1.3,
+  "threshold_black": 0.505,
   "dark_key_phys_threshold": 0.5,
   "channel_names": [
     "r_norm",
@@ -74,88 +78,110 @@
   ],
   "val_metrics": {
     "combined_flat_and_arch": {
-      "auroc": 0.9948,
-      "f1": 0.9227,
-      "precision": 0.9238,
-      "recall": 0.9216,
-      "hover_fpr": 0.019,
-      "accuracy": 0.9691
+      "auroc": 0.9901,
+      "f1": 0.9012,
+      "precision": 0.8665,
+      "recall": 0.9387,
+      "hover_fpr": 0.0362,
+      "accuracy": 0.9588
     },
     "flat": {
-      "auroc": 0.9951,
-      "f1": 0.9291,
-      "precision": 0.9268,
-      "recall": 0.9314,
-      "hover_fpr": 0.0184,
-      "accuracy": 0.9716
+      "auroc": 0.9898,
+      "f1": 0.8946,
+      "precision": 0.8565,
+      "recall": 0.9363,
+      "hover_fpr": 0.0392,
+      "accuracy": 0.9559
     },
     "bent_arch": {
-      "auroc": 0.9946,
-      "f1": 0.9163,
-      "precision": 0.9208,
-      "recall": 0.9118,
-      "hover_fpr": 0.0196,
-      "accuracy": 0.9667
+      "auroc": 0.9906,
+      "f1": 0.9078,
+      "precision": 0.8767,
+      "recall": 0.9412,
+      "hover_fpr": 0.0331,
+      "accuracy": 0.9618
     },
     "int8_flat": {
-      "auroc": 0.9946,
-      "f1": 0.9181,
-      "precision": 0.9296,
-      "recall": 0.9069,
-      "hover_fpr": 0.0172,
-      "accuracy": 0.9676
+      "auroc": 0.9895,
+      "f1": 0.8837,
+      "precision": 0.8407,
+      "recall": 0.9314,
+      "hover_fpr": 0.0441,
+      "accuracy": 0.951
     },
     "int8_bent_arch": {
-      "auroc": 0.994,
-      "f1": 0.9082,
-      "precision": 0.9196,
-      "recall": 0.8971,
-      "hover_fpr": 0.0196,
-      "accuracy": 0.9637
+      "auroc": 0.9911,
+      "f1": 0.8972,
+      "precision": 0.8571,
+      "recall": 0.9412,
+      "hover_fpr": 0.0392,
+      "accuracy": 0.9569
     },
     "stage_blue": {
-      "auroc": 0.9148,
-      "f1": 0.8063,
-      "precision": 0.8467,
-      "recall": 0.7697,
-      "hover_fpr": 0.0397,
-      "accuracy": 0.9181
+      "auroc": 0.856,
+      "f1": 0.6764,
+      "precision": 0.6517,
+      "recall": 0.703,
+      "hover_fpr": 0.1069,
+      "accuracy": 0.851
     },
     "stage_blue_int8": {
-      "auroc": 0.9113,
-      "f1": 0.7759,
-      "precision": 0.8657,
-      "recall": 0.703,
-      "hover_fpr": 0.031,
-      "accuracy": 0.9101
+      "auroc": 0.853,
+      "f1": 0.6725,
+      "precision": 0.6497,
+      "recall": 0.697,
+      "hover_fpr": 0.1069,
+      "accuracy": 0.8497
+    },
+    "diffuse_val": {
+      "auroc": 1.0,
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "hover_fpr": 0.0,
+      "accuracy": 1.0
+    },
+    "diffuse_val_int8": {
+      "auroc": 1.0,
+      "f1": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "hover_fpr": 0.0,
+      "accuracy": 1.0
     },
     "white_keys": {
-      "auroc": 0.9832,
-      "f1": 0.8979,
-      "precision": 0.9017,
-      "recall": 0.8942,
-      "hover_fpr": 0.0188,
-      "accuracy": 0.9672
+      "auroc": 0.9679,
+      "f1": 0.8358,
+      "precision": 0.7796,
+      "recall": 0.9008,
+      "hover_fpr": 0.0509,
+      "accuracy": 0.9411
     },
     "black_keys": {
-      "auroc": 0.9518,
-      "f1": 0.8771,
-      "precision": 0.9055,
-      "recall": 0.8505,
-      "hover_fpr": 0.0549,
-      "accuracy": 0.9089
+      "auroc": 0.925,
+      "f1": 0.8426,
+      "precision": 0.8744,
+      "recall": 0.8131,
+      "hover_fpr": 0.0723,
+      "accuracy": 0.8839
     },
-    "shadow_mask_peak_touch": 0.5741,
-    "shadow_mask_peak_hover": 0.1697
+    "shadow_mask_peak_touch": 0.0027,
+    "shadow_mask_peak_hover": 0.0002
   },
   "export": {
-    "fp32_bytes": 1284384,
-    "int8_bytes": 493824,
+    "fp32_bytes": 1271548,
+    "int8_bytes": 480432,
     "int8_quant_mode": "full_int8_float_io",
     "inputs": [
       {
-        "name": "serving_default_crop:0",
+        "name": "crop",
         "shape": [
+          1,
+          64,
+          64,
+          8
+        ],
+        "shape_signature": [
           1,
           64,
           64,
@@ -164,8 +190,12 @@
         "dtype": "<class 'numpy.float32'>"
       },
       {
-        "name": "serving_default_phys:0",
+        "name": "phys",
         "shape": [
+          1,
+          6
+        ],
+        "shape_signature": [
           1,
           6
         ],
@@ -174,16 +204,26 @@
     ],
     "outputs": [
       {
-        "name": "StatefulPartitionedCall_1:0",
+        "name": "Identity",
         "shape": [
+          1,
+          1
+        ],
+        "shape_signature": [
           1,
           1
         ],
         "dtype": "<class 'numpy.float32'>"
       },
       {
-        "name": "StatefulPartitionedCall_1:1",
+        "name": "Identity_1",
         "shape": [
+          1,
+          16,
+          16,
+          1
+        ],
+        "shape_signature": [
           1,
           16,
           16,
@@ -191,6 +231,96 @@
         ],
         "dtype": "<class 'numpy.float32'>"
       }
+    ],
+    "int8_inputs": [
+      {
+        "name": "crop",
+        "shape": [
+          1,
+          64,
+          64,
+          8
+        ],
+        "shape_signature": [
+          1,
+          64,
+          64,
+          8
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      },
+      {
+        "name": "phys",
+        "shape": [
+          1,
+          6
+        ],
+        "shape_signature": [
+          1,
+          6
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      }
+    ],
+    "int8_outputs": [
+      {
+        "name": "Identity",
+        "shape": [
+          1,
+          1
+        ],
+        "shape_signature": [
+          1,
+          1
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      },
+      {
+        "name": "Identity_1",
+        "shape": [
+          1,
+          16,
+          16,
+          1
+        ],
+        "shape_signature": [
+          1,
+          16,
+          16,
+          1
+        ],
+        "dtype": "<class 'numpy.float32'>"
+      }
+    ],
+    "fp32_ops": [
+      "ADD",
+      "CONCATENATION",
+      "CONV_2D",
+      "DELEGATE",
+      "DEPTHWISE_CONV_2D",
+      "FULLY_CONNECTED",
+      "LOGISTIC",
+      "MEAN",
+      "MUL",
+      "REDUCE_MAX",
+      "RESHAPE",
+      "TILE"
+    ],
+    "int8_ops": [
+      "ADD",
+      "CONCATENATION",
+      "CONV_2D",
+      "DELEGATE",
+      "DEPTHWISE_CONV_2D",
+      "DEQUANTIZE",
+      "FULLY_CONNECTED",
+      "LOGISTIC",
+      "MEAN",
+      "MUL",
+      "QUANTIZE",
+      "REDUCE_MAX",
+      "RESHAPE",
+      "TILE"
     ]
   }
 }

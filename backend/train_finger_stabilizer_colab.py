@@ -1321,8 +1321,20 @@ def main() -> int:
     m_synth = _evaluate_val_metrics(model, x_s_va, y_s_va, reg_s_va)
     m_real = _evaluate_val_metrics(model, x_r_va, y_r_va, reg_r_va) if len(x_r_va) > 0 else {}
 
-    # 4. Export FP32 TFLite with strict built-in ops ONLY
-    conv = tf.lite.TFLiteConverter.from_keras_model(model)
+    # 4. Export static batch=1 FP32 TFLite with strict built-in ops ONLY
+    from tensorflow.python.framework.convert_to_constants import convert_variables_to_constants_v2  # type: ignore
+
+    @tf.function(
+        input_signature=[
+            tf.TensorSpec(shape=[1, WINDOW_LEN, NUM_FEATURES], dtype=tf.float32, name="finger_seq")
+        ]
+    )
+    def _serving_fn(finger_seq: Any) -> Any:
+        return model(finger_seq, training=False)
+
+    concrete_fn = _serving_fn.get_concrete_function()
+    frozen_fn = convert_variables_to_constants_v2(concrete_fn)
+    conv = tf.lite.TFLiteConverter.from_concrete_functions([frozen_fn], model)
     conv.optimizations = []
     conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
     tflite_bytes = conv.convert()
@@ -1333,13 +1345,21 @@ def main() -> int:
     meta_path = local_model_dir / "finger_stabilizer_meta.json"
     tflite_path.write_bytes(tflite_bytes)
 
-    # Verify ops & Keras vs TFLite parity
+    # Verify static batch=1 shape_signatures, ops & Keras vs TFLite parity
     from ai_edge_litert.interpreter import Interpreter as LiteRTInterpreter  # type: ignore
 
     interp = LiteRTInterpreter(model_path=str(tflite_path), num_threads=1)
     interp.allocate_tensors()
+    in_sigs = [d["shape_signature"].tolist() for d in interp.get_input_details()]
+    out_sigs = [d["shape_signature"].tolist() for d in interp.get_output_details()]
+    if any(-1 in sig for sig in in_sigs + out_sigs):
+        raise RuntimeError(f"Dynamic -1 dimension in finger_stabilizer.tflite: in={in_sigs}, out={out_sigs}")
     op_names = sorted({str(op.get("op_name", "")) for op in interp._get_ops_details()}) if hasattr(interp, "_get_ops_details") else []
-    flex_ops = [op for op in op_names if "FLEX" in op.upper() or "CUSTOM" in op.upper()]
+    flex_ops = [
+        op
+        for op in op_names
+        if "FLEX" in op.upper() or "CUSTOM" in op.upper() or "VARIABLE" in op.upper() or "VAR_HANDLE" in op.upper()
+    ]
 
     in_idx = int(interp.get_input_details()[0]["index"])
     out_idx = int(interp.get_output_details()[0]["index"])

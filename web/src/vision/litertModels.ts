@@ -1054,6 +1054,7 @@ export class FingerStabilizerBrowser {
 
   private readonly model: CompiledModel;
   private readonly winBuf = new Float32Array(STAB_WINDOW_LEN * STAB_NUM_FEATURES);
+  private lastPredictWarnMs = 0;
   private disposed = false;
 
   private constructor(model: CompiledModel, meta: Partial<FingerStabilizerMeta>) {
@@ -1184,7 +1185,12 @@ export class FingerStabilizerBrowser {
         latencyMs: performance.now() - t0,
         usedModel: true,
       };
-    } catch {
+    } catch (err) {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - this.lastPredictWarnMs >= 5000) {
+        this.lastPredictWarnMs = now;
+        console.warn('[FingerStabilizerBrowser] predict failed, using deterministic fallback:', err);
+      }
       return deterministicStabilizerPredict(history);
     } finally {
       safeDeleteTensor(tIn);

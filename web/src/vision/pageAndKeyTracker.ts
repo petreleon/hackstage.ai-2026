@@ -343,6 +343,30 @@ function percentileOf(arr: number[], q: number): number {
   return copy[idx];
 }
 
+function insertionSortF32(buf: Float32Array, len: number): void {
+  for (let i = 1; i < len; i++) {
+    const v = buf[i];
+    let j = i - 1;
+    while (j >= 0 && buf[j] > v) {
+      buf[j + 1] = buf[j];
+      j--;
+    }
+    buf[j + 1] = v;
+  }
+}
+
+function insertionSortF64(buf: Float64Array, len: number): void {
+  for (let i = 1; i < len; i++) {
+    const v = buf[i];
+    let j = i - 1;
+    while (j >= 0 && buf[j] > v) {
+      buf[j + 1] = buf[j];
+      j--;
+    }
+    buf[j + 1] = v;
+  }
+}
+
 const _combColBuf = new Float64Array(COMB_LEN);
 const _combDarkBuf = new Float64Array(COMB_LEN);
 const _combSortColBuf = new Float64Array(COMB_LEN);
@@ -549,6 +573,7 @@ export class ClientPageTracker {
   private prevHNormToCam: Mat3 | null = null;
   private prevHCamToNorm: Mat3 | null = null;
   private holdCount = 0;
+  private acqCooldown = 0;
   private lastW = 0;
   private lastH = 0;
 
@@ -561,12 +586,14 @@ export class ClientPageTracker {
   private visited = new Uint8Array(0);
   private bfsQueue = new Int32Array(0);
   private combGray = new Uint8Array(COMB_W * COMB_H);
+  private ringScratch = new Float64Array(8);
 
   public reset(): void {
     this.prevCornersFull = null;
     this.prevHNormToCam = null;
     this.prevHCamToNorm = null;
     this.holdCount = 0;
+    this.acqCooldown = 0;
     this.lastW = 0;
     this.lastH = 0;
   }
@@ -720,16 +747,18 @@ export class ClientPageTracker {
         // Elliptical bright white-paper halo check (hugs foreshortened oblique corner dots snugly!)
         const ringRx = 0.75 * bw + 1.8;
         const ringRy = 0.75 * bh + 1.8;
-        const ringSamples: number[] = [];
+        const ringSamples = this.ringScratch;
+        let ringLen = 0;
         for (let k = 0; k < ringOffsets.length; k++) {
           const rx = Math.round(cx + ringOffsets[k][0] * ringRx);
           const ry = Math.round(cy + ringOffsets[k][1] * ringRy);
           if (rx >= 0 && rx < dw && ry >= 0 && ry < dh) {
-            ringSamples.push(gray[ry * dw + rx]);
+            ringSamples[ringLen++] = gray[ry * dw + rx];
           }
         }
-        if (ringSamples.length < 5) continue;
-        const ringBright = percentileOf(ringSamples, 0.70);
+        if (ringLen < 5) continue;
+        insertionSortF64(ringSamples, ringLen);
+        const ringBright = ringSamples[Math.min(ringLen - 1, Math.max(0, Math.round(0.70 * (ringLen - 1))))];
         const contrast = ringBright - coreMean;
         if (ringBright < 86 || contrast < 18) continue;
 
@@ -757,6 +786,14 @@ export class ClientPageTracker {
     dw: number,
     dh: number,
   ): { score: number; score0: number; flipped: boolean; orientedQuad: Quad4; contrast: number } | null {
+    // Reject mirrored / counter-clockwise quads (must stay clockwise in y-down image coords)
+    if (
+      (quadDs[1].x - quadDs[0].x) * (quadDs[2].y - quadDs[1].y) -
+        (quadDs[1].y - quadDs[0].y) * (quadDs[2].x - quadDs[1].x) <=
+      1e-3
+    ) {
+      return null;
+    }
     const H_n2d = computeHomography(CANONICAL_NORM_4, quadDs);
     if (!H_n2d) return null;
     const H_combToDs = mul3x3(H_n2d, S_COMB_RECT_TO_NORM);
@@ -879,7 +916,7 @@ export class ClientPageTracker {
     const comb = this.evaluateQuadComb(candQuad, dw, dh);
     if (!comb) return null;
     // Steady-state comb threshold: non-flipped 0-deg orientation must pass minScore!
-    const minScore = status === '4/4' ? 0.30 : 0.28;
+    const minScore = status === '4/4' ? 0.30 : status === '3/4' ? 0.32 : 0.36;
     if (comb.flipped || comb.score0 < minScore) return null;
 
     return { status, visibleCount: visIdx.length, quadDs: candQuad };
@@ -891,27 +928,37 @@ export class ClientPageTracker {
     dw: number,
     dh: number,
   ): Quad4 | null {
-    const n = Math.min(blobs.length, 22);
+    const n = Math.min(blobs.length, 16);
     if (n < 4) return null;
 
     const minArea = 0.03 * dw * dh;
     const candidates: Array<{ quad: Quad4; geomScore: number }> = [];
 
     for (let i = 0; i < n - 3; i++) {
+      const bi = blobs[i];
       for (let j = i + 1; j < n - 2; j++) {
+        const bj = blobs[j];
         for (let k = j + 1; k < n - 1; k++) {
+          const bk = blobs[k];
           for (let l = k + 1; l < n; l++) {
-            const aMin = Math.min(blobs[i].area, blobs[j].area, blobs[k].area, blobs[l].area);
-            const aMax = Math.max(blobs[i].area, blobs[j].area, blobs[k].area, blobs[l].area);
+            const bl = blobs[l];
+            const aMin = Math.min(bi.area, bj.area, bk.area, bl.area);
+            const aMax = Math.max(bi.area, bj.area, bk.area, bl.area);
             // All 4 fiducial dots on one A4 sheet have comparable apparent size (even under perspective)
             if (aMax > 6.5 * Math.max(1, aMin)) continue;
 
-            const pts: Pt2[] = [blobs[i], blobs[j], blobs[k], blobs[l]];
-            // Sort cyclically (clockwise in image y-down coords) around centroid
-            const mx = 0.25 * (pts[0].x + pts[1].x + pts[2].x + pts[3].x);
-            const my = 0.25 * (pts[0].y + pts[1].y + pts[2].y + pts[3].y);
-            pts.sort((a, b) => Math.atan2(a.y - my, a.x - mx) - Math.atan2(b.y - my, b.x - mx));
-            const q0: Quad4 = [pts[0], pts[1], pts[2], pts[3]];
+            // Fast zero-alloc cyclic sort around topmost-left anchor point (avoids 4x Math.atan2)
+            let p0: Pt2 = bi;
+            let p1: Pt2 = bj;
+            let p2: Pt2 = bk;
+            let p3: Pt2 = bl;
+            if (p1.y < p0.y || (p1.y === p0.y && p1.x < p0.x)) { const t = p0; p0 = p1; p1 = t; }
+            if (p2.y < p0.y || (p2.y === p0.y && p2.x < p0.x)) { const t = p0; p0 = p2; p2 = t; }
+            if (p3.y < p0.y || (p3.y === p0.y && p3.x < p0.x)) { const t = p0; p0 = p3; p3 = t; }
+            if ((p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x) < 0) { const t = p1; p1 = p2; p2 = t; }
+            if ((p2.x - p0.x) * (p3.y - p0.y) - (p2.y - p0.y) * (p3.x - p0.x) < 0) { const t = p2; p2 = p3; p3 = t; }
+            if ((p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x) < 0) { const t = p1; p1 = p2; p2 = t; }
+            const q0: Quad4 = [p0, p1, p2, p3];
             if (!isStrictlyConvexQuad(q0, minArea)) continue;
 
             // Check both edge pairings so landscape sheet works at any 0/90/180/270 camera angle
@@ -946,7 +993,7 @@ export class ClientPageTracker {
               if (apronPeak < 95) continue;
 
               // Prefer quads whose top/bottom edges are nearly parallel (true planar trapezoid)
-              const dotScore = blobs[i].score + blobs[j].score + blobs[k].score + blobs[l].score;
+              const dotScore = bi.score + bj.score + bk.score + bl.score;
               candidates.push({
                 quad: q,
                 geomScore: aspectFit * dotScore * (apronPeak / 180.0),
@@ -960,15 +1007,15 @@ export class ClientPageTracker {
     if (candidates.length === 0) return null;
     candidates.sort((a, b) => b.geomScore - a.geomScore);
 
-    let bestScore = 0.44; // Strict acquisition threshold -> zero false locks on faces/clutter!
+    let bestScore = 0.52; // Strict acquisition threshold -> zero false locks on faces/clutter!
     let bestQuad: Quad4 | null = null;
-    const maxEval = Math.min(candidates.length, 90);
+    const maxEval = Math.min(candidates.length, 28);
     for (let i = 0; i < maxEval; i++) {
       const comb = this.evaluateQuadComb(candidates[i].quad, dw, dh);
-      if (comb && comb.score > bestScore) {
+      if (comb && comb.contrast >= 40 && comb.score > bestScore) {
         bestScore = comb.score;
         bestQuad = comb.orientedQuad;
-        if (bestScore >= 0.78) break; // Unmistakable A4 piano lock
+        if (bestScore >= 0.74) break; // Unmistakable A4 piano lock
       }
     }
     return bestQuad;
@@ -1013,10 +1060,17 @@ export class ClientPageTracker {
     const blobs = this.extractDotCandidates(dw, dh);
 
     let tracked = this.tryFastTrack(blobs, dw, dh, dw / width, dh / height);
-    if (!tracked) {
+    if (tracked) {
+      this.acqCooldown = 0;
+    } else if (this.acqCooldown > 0) {
+      this.acqCooldown--;
+    } else {
       const acquired = this.tryFullAcquire(blobs, dw, dh);
       if (acquired) {
         tracked = { status: '4/4', visibleCount: 4, quadDs: acquired };
+        this.acqCooldown = 0;
+      } else {
+        this.acqCooldown = 1;
       }
     }
 
@@ -1125,6 +1179,45 @@ const RECT_WHITE_H = RECT_Y1 - RECT_Y0;
 const RECT_BLACK_W = RECT_WHITE_W * BLACK_TO_WHITE_W_RATIO;
 const RECT_BLACK_H = RECT_WHITE_H * BLACK_TO_WHITE_H_RATIO;
 const RECT_BLACK_Y1 = RECT_Y0 + RECT_BLACK_H;
+
+// Precomputed bilinear upsample tables for 96x64 -> 384x256 paper envelope
+const ENV_W = RECT_W >> 2;
+const ENV_H = RECT_H >> 2;
+const ENV_X0 = new Int32Array(RECT_W);
+const ENV_X1 = new Int32Array(RECT_W);
+const ENV_WX = new Float32Array(RECT_W);
+const ENV_Y0 = new Int32Array(RECT_H);
+const ENV_Y1 = new Int32Array(RECT_H);
+const ENV_WY = new Float32Array(RECT_H);
+for (let x = 0; x < RECT_W; x++) {
+  const fx = (x + 0.5) * 0.25 - 0.5;
+  const x0 = fx < 0 ? 0 : fx >= ENV_W - 1 ? ENV_W - 1 : Math.floor(fx);
+  ENV_X0[x] = x0;
+  ENV_X1[x] = x0 + 1 < ENV_W ? x0 + 1 : ENV_W - 1;
+  ENV_WX[x] = fx < 0 ? 0 : fx >= ENV_W - 1 ? 1 : fx - x0;
+}
+for (let y = 0; y < RECT_H; y++) {
+  const fy = (y + 0.5) * 0.25 - 0.5;
+  const y0 = fy < 0 ? 0 : fy >= ENV_H - 1 ? ENV_H - 1 : Math.floor(fy);
+  ENV_Y0[y] = y0;
+  ENV_Y1[y] = y0 + 1 < ENV_H ? y0 + 1 : ENV_H - 1;
+  ENV_WY[y] = fy < 0 ? 0 : fy >= ENV_H - 1 ? 1 : fy - y0;
+}
+
+const FB_TARGET_ST = [1, 2, 3, 5, 6, 8, 9, 10, 12, 13];
+const FB_TARGET_MASK = FB_TARGET_ST.reduce((m, s) => m | (1 << s), 0);
+const FB_GAP_MASK = (1 << 4) | (1 << 7) | (1 << 11);
+const FB_ST_PAIRS: ReadonlyArray<[number, number]> = (() => {
+  const pairs: Array<[number, number]> = [];
+  for (let ti = 0; ti < FB_TARGET_ST.length - 1; ti++) {
+    for (let tk = ti + 1; tk < FB_TARGET_ST.length; tk++) {
+      if (FB_TARGET_ST[tk] - FB_TARGET_ST[ti] >= 5) {
+        pairs.push([FB_TARGET_ST[ti], FB_TARGET_ST[tk] - FB_TARGET_ST[ti]]);
+      }
+    }
+  }
+  return pairs;
+})();
 
 /** Fit a robust 2D line (point, unit_dir) to small N (3..8) edge points via 2x2 closed-form IRLS. */
 function fitRobustLine(pts: Pt2[]): { p: Pt2; d: Pt2 } | null {
@@ -1280,6 +1373,7 @@ export class ClientIndividualKeyTracker {
   private prevUnoccludedPx = new Map<number, Quad4>();
   private prevResult: ClientKeysResult | null = null;
   private holdFrames = 0;
+  private fallbackCooldown = 0;
   private lastW = 0;
   private lastH = 0;
 
@@ -1315,25 +1409,31 @@ export class ClientIndividualKeyTracker {
   private skinPB = new Float32Array(48 * 32);
   private skinBlurTmp = new Float32Array(48 * 32);
   private skinGraySamples = new Float64Array(48 * 32);
+  private skinGr = new Float32Array(48 * 32);
+  private skinGg = new Float32Array(48 * 32);
+  private skinGb = new Float32Array(48 * 32);
+  private skinABg = new Float32Array(48 * 32);
+  private skinBBg = new Float32Array(48 * 32);
 
   // Reusable ROI / ridge scratch buffers (zero per-key / per-frame GC churn)
   private roiCap = 0;
   private roiBin = new Uint8Array(0);
   private roiTmpE = new Uint8Array(0);
   private roiEro = new Uint8Array(0);
-  private roiTmpD = new Uint8Array(0);
   private roiClean = new Uint8Array(0);
   private roiVis = new Uint8Array(0);
   private roiQueue = new Int32Array(0);
-  private roiDarkVals: number[] = [];
+  private hist64 = new Int32Array(64);
   private subpixProf = new Float32Array(32);
   private borderProf = new Float32Array(64);
   private borderValid = new Uint8Array(64);
   private borderProfS = new Float32Array(64);
   private divProf = new Float32Array(64);
   private divValid = new Uint8Array(64);
-  private ridgeValsScratch: number[] = [];
-  private ridgeValidScratch: number[] = [];
+  private smallSortBuf = new Float32Array(64);
+  private ridgeValidBuf = new Float32Array(64);
+  private fbMatchIdx = new Int32Array(20);
+  private fbBestIdx = new Int32Array(20);
 
   // Reusable fallback buffers
   private fbW = 0;
@@ -1355,7 +1455,6 @@ export class ClientIndividualKeyTracker {
     this.roiBin = new Uint8Array(need);
     this.roiTmpE = new Uint8Array(need);
     this.roiEro = new Uint8Array(need);
-    this.roiTmpD = new Uint8Array(need);
     this.roiClean = new Uint8Array(need);
     this.roiVis = new Uint8Array(need);
     this.roiQueue = new Int32Array(need);
@@ -1380,6 +1479,7 @@ export class ClientIndividualKeyTracker {
     this.prevUnoccludedPx.clear();
     this.prevResult = null;
     this.holdFrames = 0;
+    this.fallbackCooldown = 0;
     this.lastW = 0;
     this.lastH = 0;
   }
@@ -1440,30 +1540,28 @@ export class ClientIndividualKeyTracker {
     // Smooth paper envelope with radius-2 box blur
     separableBoxBlur(small, out, tmp, ew, eh, 2);
 
-    // Bilinear upsample paper envelope and compute normalized darkness
+    // Bilinear upsample paper envelope using precomputed lookup tables
+    const rectGray = this.rectGray;
+    const paperBg = this.paperBg;
+    const darkness = this.darkness;
     for (let y = 0; y < RECT_H; y++) {
-      const fy = (y + 0.5) * 0.25 - 0.5;
-      const y0 = clamp(Math.floor(fy), 0, eh - 1);
-      const y1 = y0 + 1 < eh ? y0 + 1 : eh - 1;
-      const wy = clamp(fy - y0, 0, 1);
+      const wy = ENV_WY[y];
       const omy = 1 - wy;
-      const r0 = y0 * ew;
-      const r1 = y1 * ew;
+      const r0 = ENV_Y0[y] * ew;
+      const r1 = ENV_Y1[y] * ew;
       const rowOff = y * RECT_W;
       for (let x = 0; x < RECT_W; x++) {
-        const fx = (x + 0.5) * 0.25 - 0.5;
-        const x0 = clamp(Math.floor(fx), 0, ew - 1);
-        const x1 = x0 + 1 < ew ? x0 + 1 : ew - 1;
-        const wx = clamp(fx - x0, 0, 1);
-        const bg = Math.max(
-          45.0,
+        const x0 = ENV_X0[x];
+        const x1 = ENV_X1[x];
+        const wx = ENV_WX[x];
+        let bg =
           (out[r0 + x0] * (1 - wx) + out[r0 + x1] * wx) * omy +
-            (out[r1 + x0] * (1 - wx) + out[r1 + x1] * wx) * wy,
-        );
+          (out[r1 + x0] * (1 - wx) + out[r1 + x1] * wx) * wy;
+        if (bg < 45.0) bg = 45.0;
         const idx = rowOff + x;
-        this.paperBg[idx] = bg;
-        const d = (bg - this.rectGray[idx]) / bg;
-        this.darkness[idx] = d > 0 ? (d < 1 ? d : 1) : 0;
+        paperBg[idx] = bg;
+        const d = (bg - rectGray[idx]) / bg;
+        darkness[idx] = d > 0 ? (d < 1 ? d : 1) : 0;
       }
     }
   }
@@ -1519,37 +1617,49 @@ export class ClientIndividualKeyTracker {
     separableBoxBlur(gW, pG, tmp, sw, sh, 4);
     separableBoxBlur(bW, pB, tmp, sw, sh, 4);
 
-    // 2. Local WB + warm-skin + paper-relative opponent chroma mask at half-res (192x128)
+    // 2. Precompute per-48x32-cell WB gains & paper opponent baselines (16x fewer divisions!)
+    const cellN = sw * sh;
+    const sGr = this.skinGr;
+    const sGg = this.skinGg;
+    const sGb = this.skinGb;
+    const sABg = this.skinABg;
+    const sBBg = this.skinBBg;
+    for (let sIdx = 0; sIdx < cellN; sIdx++) {
+      const wd = wDen[sIdx] > 1e-4 ? wDen[sIdx] : 1e-4;
+      const pr = pR[sIdx] / wd > 28 ? pR[sIdx] / wd : 28;
+      const pg = pG[sIdx] / wd > 28 ? pG[sIdx] / wd : 28;
+      const pb = pB[sIdx] / wd > 28 ? pB[sIdx] / wd : 28;
+      const pm = (pr + pg + pb) * (1.0 / 3.0);
+      const gr = clamp(pm / pr, 0.60, 1.65);
+      const gg = clamp(pm / pg, 0.60, 1.65);
+      const gb = clamp(pm / pb, 0.60, 1.65);
+      sGr[sIdx] = gr;
+      sGg[sIdx] = gg;
+      sGb[sIdx] = gb;
+      const prWb = pr * gr < 255 ? pr * gr : 255;
+      const pgWb = pg * gg < 255 ? pg * gg : 255;
+      const pbWb = pb * gb < 255 ? pb * gb : 255;
+      sABg[sIdx] = prWb - pgWb;
+      sBBg[sIdx] = 0.5 * (prWb + pgWb) - pbWb;
+    }
+
+    // 3. Local WB + warm-skin + paper-relative opponent chroma mask at half-res (192x128)
     const raw = this.skinHalfRaw;
+    const rectRgba = this.rectRgba;
     for (let hy = 0; hy < hh; hy++) {
-      const sy = clamp(hy >> 2, 0, sh - 1);
-      const ry = hy << 1;
+      const sy = hy >> 2 < sh ? hy >> 2 : sh - 1;
+      const sRow = sy * sw;
+      const ryOff = (hy << 1) * RECT_W;
+      const hOff = hy * hw;
       for (let hx = 0; hx < hw; hx++) {
-        const sx = clamp(hx >> 2, 0, sw - 1);
-        const rx = hx << 1;
-        const sIdx = sy * sw + sx;
-        const wd = Math.max(wDen[sIdx], 1e-4);
-        const pr = Math.max(28, pR[sIdx] / wd);
-        const pg = Math.max(28, pG[sIdx] / wd);
-        const pb = Math.max(28, pB[sIdx] / wd);
-        const pm = (pr + pg + pb) / 3.0;
-        const gr = clamp(pm / pr, 0.60, 1.65);
-        const gg = clamp(pm / pg, 0.60, 1.65);
-        const gb = clamp(pm / pb, 0.60, 1.65);
+        const sx = hx >> 2 < sw ? hx >> 2 : sw - 1;
+        const sIdx = sRow + sx;
+        const ri = (ryOff + (hx << 1)) << 2;
+        const r = Math.min(255, rectRgba[ri] * sGr[sIdx]);
+        const g = Math.min(255, rectRgba[ri + 1] * sGg[sIdx]);
+        const b = Math.min(255, rectRgba[ri + 2] * sGb[sIdx]);
 
-        // Residual paper opponent reference after gain clamp (protects paper under extreme blue LED!)
-        const prWb = Math.min(255, pr * gr);
-        const pgWb = Math.min(255, pg * gg);
-        const pbWb = Math.min(255, pb * gb);
-        const aBg = prWb - pgWb;
-        const bBg = 0.5 * (prWb + pgWb) - pbWb;
-
-        const ri = (ry * RECT_W + rx) << 2;
-        const r = Math.min(255, this.rectRgba[ri] * gr);
-        const g = Math.min(255, this.rectRgba[ri + 1] * gg);
-        const b = Math.min(255, this.rectRgba[ri + 2] * gb);
-
-        const rgbSum = Math.max(30, r + g + b);
+        const rgbSum = r + g + b > 30 ? r + g + b : 30;
         const rb = r - b;
         const warmWb = rb * 100 > 9 * rgbSum && rb >= 15 && r > 62;
 
@@ -1560,59 +1670,52 @@ export class ClientIndividualKeyTracker {
 
         // Paper-relative opponent chroma (catches blue-lit hands & colored sleeves, skips paper & black keys)
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        const aOpp = (r - g) - aBg; // warm/red shift relative to local paper
-        const bOpp = (0.5 * (r + g) - b) - bBg; // yellow-blue opponent relative to local paper
-        const cDist = Math.hypot(aOpp, bOpp);
+        const aOpp = (r - g) - sABg[sIdx];
+        const bOpp = 0.5 * (r + g) - b - sBBg[sIdx];
+        const cDistSq = aOpp * aOpp + bOpp * bOpp;
         const chromaHand =
-          (aOpp >= 14 && cDist >= 20 && lum >= 52) ||
-          (cDist >= 34 && lum >= 48 && lum <= 232);
+          (aOpp >= 14 && cDistSq >= 400 && lum >= 52) ||
+          (cDistSq >= 1156 && lum >= 48 && lum <= 232);
 
-        raw[hy * hw + hx] = warmWb || ycrcbSkin || chromaHand ? 1 : 0;
+        raw[hOff + hx] = warmWb || ycrcbSkin || chromaHand ? 1 : 0;
       }
     }
 
-    // 3. 3x3 morphological open (erode then dilate) + radius-2 dilation at half-res
+    // 4. 3x3 morphological open (erode) + separable 5x5 dilation at half-res (192x128)
     const tBuf = this.skinHalfTmp;
     const outH = this.skinHalfOut;
-    // Erode 3x3
-    for (let y = 0; y < hh; y++) {
-      for (let x = 0; x < hw; x++) {
-        let ok = 1;
-        if (y === 0 || y === hh - 1 || x === 0 || x === hw - 1) {
-          ok = 0;
-        } else {
-          const i = y * hw + x;
-          if (
-            raw[i] === 0 ||
-            raw[i - 1] === 0 ||
-            raw[i + 1] === 0 ||
-            raw[i - hw] === 0 ||
-            raw[i + hw] === 0
-          ) {
-            ok = 0;
-          }
-        }
-        tBuf[y * hw + x] = ok;
+    tBuf.fill(0);
+    for (let y = 1; y < hh - 1; y++) {
+      const off = y * hw;
+      for (let x = 1; x < hw - 1; x++) {
+        const i = off + x;
+        tBuf[i] = raw[i] & raw[i - 1] & raw[i + 1] & raw[i - hw] & raw[i + hw];
       }
     }
-    // Dilate radius 2 (equivalent to open + 5x5 dilate at half-res)
+    // Horizontal 5-tap dilation into raw
     for (let y = 0; y < hh; y++) {
-      const y0 = y - 2 < 0 ? 0 : y - 2;
-      const y1 = y + 2 >= hh ? hh - 1 : y + 2;
+      const off = y * hw;
       for (let x = 0; x < hw; x++) {
         const x0 = x - 2 < 0 ? 0 : x - 2;
         const x1 = x + 2 >= hw ? hw - 1 : x + 2;
         let hit = 0;
-        for (let yy = y0; yy <= y1 && hit === 0; yy++) {
-          const off = yy * hw;
-          for (let xx = x0; xx <= x1; xx++) {
-            if (tBuf[off + xx] !== 0) {
-              hit = 1;
-              break;
-            }
-          }
+        for (let xx = x0; xx <= x1; xx++) {
+          if (tBuf[off + xx] !== 0) { hit = 1; break; }
         }
-        outH[y * hw + x] = hit;
+        raw[off + x] = hit;
+      }
+    }
+    // Vertical 5-tap dilation into outH
+    for (let y = 0; y < hh; y++) {
+      const y0 = y - 2 < 0 ? 0 : y - 2;
+      const y1 = y + 2 >= hh ? hh - 1 : y + 2;
+      const off = y * hw;
+      for (let x = 0; x < hw; x++) {
+        let hit = 0;
+        for (let yy = y0; yy <= y1; yy++) {
+          if (raw[yy * hw + x] !== 0) { hit = 1; break; }
+        }
+        outH[off + x] = hit;
       }
     }
 
@@ -1771,25 +1874,44 @@ export class ClientIndividualKeyTracker {
       if (skinCnt / tot > 0.14) return { quad: null, conf: 0, occluded: true };
     }
 
-    // Collect valid darkness values (strided for speed) to find p95 adaptive threshold
-    const darkVals = this.roiDarkVals;
-    darkVals.length = 0;
+    // Collect valid darkness values into 64-bin histogram (O(N), zero sorting!) for p95 adaptive threshold
+    const hist = this.hist64;
+    hist.fill(0);
     let validCnt = 0;
+    let histCnt = 0;
     const roiTot = rw * rh;
+    const skinMask = this.skinMask;
+    const paperBg = this.paperBg;
+    const darkness = this.darkness;
     for (let y = y0; y < y1; y++) {
       const off = y * RECT_W;
       for (let x = x0; x < x1; x++) {
         const idx = off + x;
-        if (this.skinMask[idx] === 0 && this.paperBg[idx] >= 50) {
+        if (skinMask[idx] === 0 && paperBg[idx] >= 50) {
           validCnt++;
-          if (((x + y) & 1) === 0) darkVals.push(this.darkness[idx]);
+          if (((x + y) & 1) === 0) {
+            const d = darkness[idx];
+            const b = d <= 0 ? 0 : d >= 0.9999 ? 63 : (d * 64) | 0;
+            hist[b]++;
+            histCnt++;
+          }
         }
       }
     }
-    if (validCnt / roiTot < 0.35 || darkVals.length < 16) {
+    if (validCnt / roiTot < 0.35 || histCnt < 16) {
       return { quad: null, conf: 0, occluded: true };
     }
-    const p95 = percentileOf(darkVals, 0.95);
+    const targetRank = Math.floor(0.95 * (histCnt - 1));
+    let accHist = 0;
+    let p95Bin = 63;
+    for (let b = 0; b < 64; b++) {
+      accHist += hist[b];
+      if (accHist > targetRank) {
+        p95Bin = b;
+        break;
+      }
+    }
+    const p95 = (p95Bin + 0.5) / 64.0;
     if (p95 < 0.24) return { quad: null, conf: 0, occluded: false };
 
     const thresh = Math.max(0.22, 0.48 * p95);
@@ -1802,20 +1924,18 @@ export class ClientIndividualKeyTracker {
       for (let x = 0; x < rw; x++) {
         const idx = off + x;
         bin[bo + x] =
-          this.skinMask[idx] === 0 && this.paperBg[idx] >= 50 && this.darkness[idx] >= thresh
+          skinMask[idx] === 0 && paperBg[idx] >= 50 && darkness[idx] >= thresh
             ? 1
             : 0;
       }
     }
 
-    // Separable 3x3 morphological open detaches BOTH thin vertical divider stems AND the horizontal top border!
+    // Separable 3x3 morphological open (erode + sparse 3x3 dilate) detaches divider stems & top border
     const tmpE = this.roiTmpE;
     const ero = this.roiEro;
-    const tmpD = this.roiTmpD;
     const clean = this.roiClean;
     tmpE.fill(0, 0, roiSize);
     ero.fill(0, 0, roiSize);
-    tmpD.fill(0, 0, roiSize);
     clean.fill(0, 0, roiSize);
     for (let y = 0; y < rh; y++) {
       const bo = y * rw;
@@ -1826,19 +1946,18 @@ export class ClientIndividualKeyTracker {
     for (let y = 1; y < rh - 1; y++) {
       const bo = y * rw;
       for (let x = 1; x < rw - 1; x++) {
-        ero[bo + x] = tmpE[bo - rw + x] & tmpE[bo + x] & tmpE[bo + rw + x];
-      }
-    }
-    for (let y = 1; y < rh - 1; y++) {
-      const bo = y * rw;
-      for (let x = 1; x < rw - 1; x++) {
-        tmpD[bo + x] = ero[bo + x - 1] | ero[bo + x] | ero[bo + x + 1];
-      }
-    }
-    for (let y = 1; y < rh - 1; y++) {
-      const bo = y * rw;
-      for (let x = 1; x < rw - 1; x++) {
-        clean[bo + x] = tmpD[bo - rw + x] | tmpD[bo + x] | tmpD[bo + rw + x];
+        if ((tmpE[bo - rw + x] & tmpE[bo + x] & tmpE[bo + rw + x]) !== 0) {
+          ero[bo + x] = 1;
+          clean[bo - rw + x - 1] = 1;
+          clean[bo - rw + x] = 1;
+          clean[bo - rw + x + 1] = 1;
+          clean[bo + x - 1] = 1;
+          clean[bo + x] = 1;
+          clean[bo + x + 1] = 1;
+          clean[bo + rw + x - 1] = 1;
+          clean[bo + rw + x] = 1;
+          clean[bo + rw + x + 1] = 1;
+        }
       }
     }
 
@@ -1863,6 +1982,7 @@ export class ClientIndividualKeyTracker {
         let sumX = 0, sumY = 0;
         let minX = x, maxX = x, minY = y, maxY = y;
         let sumXX = 0, sumYY = 0, sumXY = 0;
+        let compSkin = 0;
 
         while (head < tail) {
           const cur = q[head++];
@@ -1873,6 +1993,7 @@ export class ClientIndividualKeyTracker {
           sumXX += cx * cx;
           sumYY += cy * cy;
           sumXY += cx * cy;
+          if (skinMask[(y0 + cy) * RECT_W + x0 + cx] !== 0) compSkin++;
           if (cx < minX) minX = cx;
           if (cx > maxX) maxX = cx;
           if (cy < minY) minY = cy;
@@ -1953,8 +2074,9 @@ export class ClientIndividualKeyTracker {
         let uMin = Infinity, uMax = -Infinity, vMin = Infinity, vMax = -Infinity;
         for (let qi = 0; qi < tail; qi++) {
           const cur = q[qi];
-          const py = ((cur / rw) | 0) - my;
-          const px = cur - ((cur / rw) | 0) * rw - mx;
+          const cy = (cur / rw) | 0;
+          const py = cy - my;
+          const px = cur - cy * rw - mx;
           const pu = px * ux + py * uy;
           const pv = px * vx + py * vy;
           if (pu < uMin) uMin = pu;
@@ -1971,13 +2093,6 @@ export class ClientIndividualKeyTracker {
         if (solidity < 0.66) continue;
 
         // Reject if component bounding box itself is heavily touched by skin
-        let compSkin = 0;
-        for (let qi = 0; qi < tail; qi++) {
-          const cur = q[qi];
-          const ryC = y0 + ((cur / rw) | 0);
-          const rxC = x0 + (cur - ((cur / rw) | 0) * rw);
-          if (this.skinMask[ryC * RECT_W + rxC] !== 0) compSkin++;
-        }
         if (compSkin / area > 0.08) continue;
 
         const dxN = Math.abs(ccx - cxPrior) / RECT_WHITE_W;
@@ -2025,16 +2140,21 @@ export class ClientIndividualKeyTracker {
       this.borderProf = new Float32Array(ny);
       this.borderValid = new Uint8Array(ny);
       this.borderProfS = new Float32Array(ny);
+      this.ridgeValidBuf = new Float32Array(ny);
     }
     const prof = this.borderProf;
     const valid = this.borderValid;
     valid.fill(0, 0, ny);
-    const rowVals = this.ridgeValsScratch;
+    const rowLenNeed = dxEnd - dxStart + 1;
+    if (this.smallSortBuf.length < rowLenNeed) {
+      this.smallSortBuf = new Float32Array(rowLenNeed);
+    }
+    const rowVals = this.smallSortBuf;
 
     let validCount = 0;
     for (let yi = 0; yi < ny; yi++) {
       const dy = -searchY + yi;
-      rowVals.length = 0;
+      let rvLen = 0;
       let totalX = 0;
       for (let dx = dxStart; dx <= dxEnd; dx++) {
         const xi = Math.round(xCenter + dx);
@@ -2044,12 +2164,12 @@ export class ClientIndividualKeyTracker {
         if (yy < 1 || yy >= RECT_H - 1) continue;
         const idx = yy * RECT_W + xi;
         if (this.skinMask[idx] === 0) {
-          rowVals.push(this.darkness[idx]);
+          rowVals[rvLen++] = this.darkness[idx];
         }
       }
-      if (totalX >= 4 && rowVals.length >= Math.max(3, Math.floor(0.55 * totalX))) {
-        rowVals.sort((a, b) => a - b);
-        prof[yi] = rowVals[Math.floor(rowVals.length * 0.35)];
+      if (totalX >= 4 && rvLen >= Math.max(3, Math.floor(0.55 * totalX))) {
+        insertionSortF32(rowVals, rvLen);
+        prof[yi] = rowVals[Math.floor(rvLen * 0.35)];
         valid[yi] = 1;
         validCount++;
       }
@@ -2058,15 +2178,16 @@ export class ClientIndividualKeyTracker {
     if (validCount < 6) return { y: null, conf: 0 };
 
     const profS = this.borderProfS;
-    const validVals = this.ridgeValidScratch;
-    validVals.length = 0;
+    const validVals = this.ridgeValidBuf;
+    let vvLen = 0;
     for (let i = 0; i < ny; i++) {
       const l = i > 0 ? prof[i - 1] : prof[i];
       const r = i + 1 < ny ? prof[i + 1] : prof[i];
       profS[i] = 0.22 * l + 0.56 * prof[i] + 0.22 * r;
-      if (valid[i]) validVals.push(profS[i]);
+      if (valid[i]) validVals[vvLen++] = profS[i];
     }
-    const bg = percentileOf(validVals, 0.30);
+    insertionSortF32(validVals, vvLen);
+    const bg = validVals[Math.min(vvLen - 1, Math.max(0, Math.round(0.30 * (vvLen - 1))))];
 
     let bestI = -1;
     let bestScore = -1;
@@ -2113,35 +2234,42 @@ export class ClientIndividualKeyTracker {
       this.divProf = new Float32Array(nx);
       this.divValid = new Uint8Array(nx);
     }
+    if (this.ridgeValidBuf.length < nx) {
+      this.ridgeValidBuf = new Float32Array(nx);
+    }
+    if (this.smallSortBuf.length < yis.length) {
+      this.smallSortBuf = new Float32Array(yis.length);
+    }
     const prof = this.divProf;
     const valid = this.divValid;
     valid.fill(0, 0, nx);
-    const colVals = this.ridgeValsScratch;
-    const validVals = this.ridgeValidScratch;
-    validVals.length = 0;
+    const colVals = this.smallSortBuf;
+    const validVals = this.ridgeValidBuf;
+    let vvLen = 0;
 
     for (let ci = 0; ci < nx; ci++) {
       const dx = -searchX + ci;
-      colVals.length = 0;
+      let cvLen = 0;
       for (let k = 0; k < yis.length; k++) {
         const xi = Math.round(baseXs[k] + dx);
         if (xi < 1 || xi >= RECT_W - 1) continue;
         const idx = yis[k] * RECT_W + xi;
         if (this.skinMask[idx] === 0) {
-          colVals.push(this.darkness[idx]);
+          colVals[cvLen++] = this.darkness[idx];
         }
       }
-      if (colVals.length >= Math.max(4, Math.floor(0.55 * yis.length))) {
-        colVals.sort((a, b) => a - b);
-        const med = colVals[colVals.length >> 1];
+      if (cvLen >= Math.max(4, Math.floor(0.55 * yis.length))) {
+        insertionSortF32(colVals, cvLen);
+        const med = colVals[cvLen >> 1];
         prof[ci] = med;
         valid[ci] = 1;
-        validVals.push(med);
+        validVals[vvLen++] = med;
       }
     }
 
-    if (validVals.length < 6) return { dx: null, conf: 0 };
-    const bg = percentileOf(validVals, 0.30);
+    if (vvLen < 6) return { dx: null, conf: 0 };
+    insertionSortF32(validVals, vvLen);
+    const bg = validVals[Math.min(vvLen - 1, Math.max(0, Math.round(0.30 * (vvLen - 1))))];
 
     let bestI = -1;
     let bestScore = -1;
@@ -2473,7 +2601,7 @@ export class ClientIndividualKeyTracker {
     width: number,
     height: number,
   ): Mat3 | null {
-    const scale = width > 480 ? 480 / width : 1.0;
+    const scale = width > 320 ? 320 / width : 1.0;
     const sw = Math.max(80, Math.round(width * scale));
     const sh = Math.max(60, Math.round(height * scale));
     this.ensureFbScratch(sw, sh);
@@ -2599,7 +2727,7 @@ export class ClientIndividualKeyTracker {
         }
         const shortS = uMax - uMin + 1;
         const longS = vMax - vMin + 1;
-        if (shortS < 4.0 || longS < 14.0) continue;
+        if (shortS < 2.8 || longS < 10.0) continue;
         const aspect = longS / shortS;
         if (aspect < 2.5 || aspect > 9.2) continue;
         if (area / (shortS * longS) < 0.72) continue;
@@ -2657,7 +2785,7 @@ export class ClientIndividualKeyTracker {
     let uax = mvy, uay = -mvx;
     if (uax * mvy - uay * mvx < 0) { uax = -uax; uay = -uay; }
 
-    const projs = bestCluster
+    let projs = bestCluster
       .map((c) => {
         const pu = c.cx * uax + c.cy * uay;
         const dot = (c.endB.x - c.endA.x) * mvx + (c.endB.y - c.endA.y) * mvy;
@@ -2666,24 +2794,25 @@ export class ClientIndividualKeyTracker {
           ea: dot >= 0 ? c.endA : c.endB,
           eb: dot >= 0 ? c.endB : c.endA,
           shortS: c.shortS,
+          longS: c.longS,
         };
-      })
-      .sort((a, b) => a.pu - b.pu);
-
-    const targetSt = [1, 2, 3, 5, 6, 8, 9, 10, 12, 13];
-    const targetMask = targetSt.reduce((m, s) => m | (1 << s), 0);
-    const gapMask = (1 << 4) | (1 << 7) | (1 << 11);
-    const stPairs: Array<[number, number]> = [];
-    for (let ti = 0; ti < targetSt.length - 1; ti++) {
-      for (let tk = ti + 1; tk < targetSt.length; tk++) {
-        if (targetSt[tk] - targetSt[ti] >= 5) {
-          stPairs.push([targetSt[ti], targetSt[tk] - targetSt[ti]]);
-        }
-      }
+      });
+    if (projs.length > 16) {
+      projs.sort((a, b) => b.longS - a.longS);
+      projs = projs.slice(0, 16);
     }
+    projs.sort((a, b) => a.pu - b.pu);
+
+    const targetMask = FB_TARGET_MASK;
+    const gapMask = FB_GAP_MASK;
+    const stPairs = FB_ST_PAIRS;
 
     let bestScore = -1;
-    let bestPairs: Array<{ st: number; top: Pt2; bot: Pt2 }> = [];
+    let bestCount = 0;
+    let bestFlip = false;
+    let bestOrd = projs;
+    const matchIdx = this.fbMatchIdx;
+    const bestIdx = this.fbBestIdx;
     const medBw = medianOf(projs.map((p) => p.shortS));
     const wwMin = (medBw / BLACK_TO_WHITE_W_RATIO) * 0.72;
     const wwMax = (medBw / BLACK_TO_WHITE_W_RATIO) * 1.48;
@@ -2710,8 +2839,8 @@ export class ClientIndividualKeyTracker {
             let nR = 0;
             let errSum = 0;
             let gapHit = false;
-            const mIdx: Array<[number, number]> = [];
             for (let bi = 0; bi < nb; bi++) {
+              if (mCnt + (nb - bi) < 6) break;
               const sEst = (xs[bi] - x0) * invWw;
               if (sEst < 0.5 || sEst > 13.5) continue;
               const sInt = Math.floor(sEst + 0.5);
@@ -2723,13 +2852,14 @@ export class ClientIndividualKeyTracker {
               }
               if (err <= 0.22 && (targetMask & bit) !== 0 && (used & bit) === 0) {
                 used |= bit;
+                matchIdx[mCnt * 2] = sInt;
+                matchIdx[mCnt * 2 + 1] = bi;
                 mCnt++;
                 if (sInt < mMin) mMin = sInt;
                 if (sInt > mMax) mMax = sInt;
                 if (sInt <= 6) nL++;
                 else if (sInt >= 8) nR++;
                 errSum += err;
-                mIdx.push([sInt, bi]);
               }
             }
             if (gapHit || mCnt < 6 || mMax - mMin < 7 || nL < 2 || nR < 2) continue;
@@ -2738,18 +2868,29 @@ export class ClientIndividualKeyTracker {
             const sc = mCnt * 3.0 + 0.25 * (mMax - mMin) - 3.5 * meanErr;
             if (sc > bestScore) {
               bestScore = sc;
-              bestPairs = mIdx.map(([st, bi]) => ({
-                st,
-                top: flip ? ord[bi].eb : ord[bi].ea,
-                bot: flip ? ord[bi].ea : ord[bi].eb,
-              }));
+              bestCount = mCnt;
+              bestFlip = flip;
+              bestOrd = ord;
+              for (let mi = 0; mi < mCnt * 2; mi++) {
+                bestIdx[mi] = matchIdx[mi];
+              }
             }
           }
         }
       }
     }
 
-    if (bestPairs.length < 6) return null;
+    if (bestCount < 6) return null;
+    const bestPairs: Array<{ st: number; top: Pt2; bot: Pt2 }> = [];
+    for (let mi = 0; mi < bestCount; mi++) {
+      const st = bestIdx[mi * 2];
+      const bi = bestIdx[mi * 2 + 1];
+      bestPairs.push({
+        st,
+        top: bestFlip ? bestOrd[bi].eb : bestOrd[bi].ea,
+        bot: bestFlip ? bestOrd[bi].ea : bestOrd[bi].eb,
+      });
+    }
     const invSx = width / sw;
     const invSy = height / sh;
     const srcUv: Pt2[] = [];
@@ -2761,7 +2902,7 @@ export class ClientIndividualKeyTracker {
       srcUv.push({ x: uc, y: BLACK_V1 });
       dstPx.push({ x: p.bot.x * invSx, y: p.bot.y * invSy });
     }
-    const ransac = computeHomographyRansac(srcUv, dstPx, 5.5, 72);
+    const ransac = computeHomographyRansac(srcUv, dstPx, 5.5, 32);
     if (!ransac || ransac.inliers < 10) return null;
     const H = ransac.H;
 
@@ -2822,7 +2963,7 @@ export class ClientIndividualKeyTracker {
   private buildHeldOrNoneResult(t0: number): ClientKeysResult {
     this.holdFrames++;
     const ms = Math.round((performance.now() - t0) * 1000) / 1000;
-    if (this.prevResult && this.holdFrames <= 15) {
+    if (this.prevResult && this.holdFrames <= 6) {
       const decay = Math.max(0.35, Math.pow(0.93, this.holdFrames));
       const keys: TrackedKeyPolygon[] = [];
       const keysByMidi = new Map<number, TrackedKeyPolygon>();
@@ -2901,10 +3042,19 @@ export class ClientIndividualKeyTracker {
     let H_use: Mat3 | null =
       H_normToCam && H_normToCam.length === 9 && invert3x3(H_normToCam) ? H_normToCam : null;
     if (!H_use) {
+      if (this.fallbackCooldown > 0) {
+        this.fallbackCooldown--;
+        return this.buildHeldOrNoneResult(t0);
+      }
       const H_fb = this.estimateFallbackHomography(rgba, width, height);
-      if (!H_fb) return this.buildHeldOrNoneResult(t0);
+      if (!H_fb) {
+        this.fallbackCooldown = 2;
+        return this.buildHeldOrNoneResult(t0);
+      }
       H_use = H_fb;
       sourceMode = 'contour_fallback';
+    } else {
+      this.fallbackCooldown = 0;
     }
 
     const H_rectToCam = mul3x3(H_use, S_RECT_TO_NORM);
@@ -3014,12 +3164,16 @@ export class ClientIndividualKeyTracker {
       lastBi = bi;
     }
 
-    // Strict post-rectification gate for contour_fallback (zero false locks on rooms/faces!)
+    // Strict post-rectification gate (blocks rooms/faces on both contour_fallback and stale homography_refined)
     const nBkDetected = bkQuads.filter((q) => q !== null).length;
+    if (nBkDetected === 0 || ((!this.prevResult || this.prevResult.keysLocked < 16) && nBkDetected < 3)) {
+      return this.buildHeldOrNoneResult(t0);
+    }
     if (sourceMode === 'contour_fallback') {
       const nLeft = bkQuads.slice(0, 5).filter((q) => q !== null).length;
       const nRight = bkQuads.slice(5).filter((q) => q !== null).length;
       if (nBkDetected < 6 || nLeft < 2 || nRight < 2) {
+        this.fallbackCooldown = 2;
         return this.buildHeldOrNoneResult(t0);
       }
       // Consistent black-key dimensions & smooth top-rail progression
@@ -3035,13 +3189,20 @@ export class ClientIndividualKeyTracker {
       }
       const medW = medianOf(bkWidths);
       const medH = medianOf(bkHeights);
-      if (medW < 5.5 || medH < 26.0) return this.buildHeldOrNoneResult(t0);
+      if (medW < 5.5 || medH < 26.0) {
+        this.fallbackCooldown = 2;
+        return this.buildHeldOrNoneResult(t0);
+      }
       const stdW = Math.sqrt(bkWidths.reduce((s, v) => s + (v - medW) * (v - medW), 0) / bkWidths.length);
       const stdH = Math.sqrt(bkHeights.reduce((s, v) => s + (v - medH) * (v - medH), 0) / bkHeights.length);
-      if (stdW / medW > 0.25 || stdH / medH > 0.25) return this.buildHeldOrNoneResult(t0);
+      if (stdW / medW > 0.25 || stdH / medH > 0.25) {
+        this.fallbackCooldown = 2;
+        return this.buildHeldOrNoneResult(t0);
+      }
       for (let i = 0; i < bkTopYs.length - 1; i++) {
         const ds = Math.max(1, bkTopYs[i + 1][0] - bkTopYs[i][0]);
         if (Math.abs(bkTopYs[i + 1][1] - bkTopYs[i][1]) / ds > 13.0) {
+          this.fallbackCooldown = 2;
           return this.buildHeldOrNoneResult(t0);
         }
       }
@@ -3058,6 +3219,7 @@ export class ClientIndividualKeyTracker {
         }
       }
       if (skinCnt / Math.max(1, (kx1 - kx0) * (ky1 - ky0)) >= 0.15) {
+        this.fallbackCooldown = 2;
         return this.buildHeldOrNoneResult(t0);
       }
     }
@@ -3127,7 +3289,10 @@ export class ClientIndividualKeyTracker {
         const q = rawQuadsPx.get(m);
         if (!q) continue;
         hasAnyQuad = true;
-        if (!isStrictlyConvexQuad(q, 20)) return this.buildHeldOrNoneResult(t0);
+        if (!isStrictlyConvexQuad(q, 20)) {
+          this.fallbackCooldown = 2;
+          return this.buildHeldOrNoneResult(t0);
+        }
         for (let i = 0; i < 4; i++) {
           if (
             q[i].x < -0.20 * width ||
@@ -3135,13 +3300,17 @@ export class ClientIndividualKeyTracker {
             q[i].y < -0.20 * height ||
             q[i].y > 1.20 * height
           ) {
+            this.fallbackCooldown = 2;
             return this.buildHeldOrNoneResult(t0);
           }
         }
         const d = quadRmsError(q, priorQuadsPx.get(m)!);
         if (d > maxDev) maxDev = d;
       }
-      if (!hasAnyQuad || maxDev > 45.0) return this.buildHeldOrNoneResult(t0);
+      if (!hasAnyQuad || maxDev > 45.0) {
+        this.fallbackCooldown = 2;
+        return this.buildHeldOrNoneResult(t0);
+      }
     }
 
     // 5. Stage 3: IDW Occlusion Recovery + Fast Temporal Smoothing (deadzone=0.40, alpha=0.58..0.95, snap>45)
@@ -3407,6 +3576,7 @@ export class ClientIndividualKeyTracker {
     };
     this.prevResult = result;
     this.holdFrames = 0;
+    this.fallbackCooldown = 0;
     return result;
   }
 

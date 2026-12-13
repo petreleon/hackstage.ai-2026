@@ -59,6 +59,11 @@ from backend.contact_shadow_features import (  # noqa: E402
 from backend.individual_key_tracker import (  # noqa: E402
     BLACK_SPECS,
     IndividualKeyTracker,
+    PIANO_U0,
+    PIANO_V0,
+    PIANO_V1,
+    WHITE_SPECS,
+    WHITE_W_U as IKT_WHITE_W_U,
     build_canonical_key_quads_norm,
 )
 from backend.train_contact_shadow_metal import (  # noqa: E402
@@ -74,8 +79,6 @@ from backend.train_contact_shadow_metal import (  # noqa: E402
     compute_domain_balanced_weights,
     compute_multidomain_selection_score,
     empty_dataset_dict,
-    export_tflite_models,
-    fit_per_key_calibration_and_thresholds,
     make_focal_contact_loss,
     make_mask_soft_dice_bce_loss,
     mine_hard_negative_hover_weights,
@@ -84,6 +87,9 @@ from backend.train_contact_shadow_metal import (  # noqa: E402
 DEFAULT_NPZ_PATH = Path("/content/drive/MyDrive/piano_v8/real_train_v80.npz")
 DEFAULT_LIVE_TRAIN_SESSION_DIR = REPO_ROOT / "recordings" / "session_20261212_163636"
 DEFAULT_STAGE_SESSION_DIR = REPO_ROOT / "recordings" / "session_20261212_145311"
+DEFAULT_DIFFUSE_VIDEO_PATH = REPO_ROOT / "recordings" / "browser_session_20261213_083634" / "raw_cam.webm"
+DEFAULT_SFN_MODEL_PATH = REPO_ROOT / "web" / "public" / "models" / "sheet_finger_net.tflite"
+DEFAULT_SFN_META_PATH = REPO_ROOT / "web" / "public" / "models" / "sheet_finger_net_meta.json"
 DEFAULT_HAND_TASK_PATH = Path("/content/hand_landmarker.task")
 DEFAULT_MODELS_DIR = BACKEND_DIR / "models"
 DEFAULT_DRIVE_OUT_DIR = Path("/content/drive/MyDrive/piano_v8/bent_contact_shadow_a100")
@@ -98,8 +104,24 @@ DEFAULT_TRAIN_SESSIONS: Tuple[str, ...] = (
 )
 DEFAULT_VAL_SESSIONS: Tuple[str, ...] = ("session_20261202_1815",)
 
-MODEL_VERSION = "BentContactShadowNet-v3.1-colab-a100"
+MODEL_VERSION = "BentContactShadowNet-v3.2-diffuse-colab-a100"
 UPSCALE_FACTOR = 3
+SFN_RECT_W = 256
+SFN_RECT_H = 192
+SFN_U_MIN = -0.15
+SFN_U_MAX = 1.15
+SFN_V_MIN = -0.22
+SFN_V_MAX = 1.22
+SFN_CANON_NORM_FROM_RECT = np.linalg.inv(
+    np.array(
+        [
+            [SFN_RECT_W / (SFN_U_MAX - SFN_U_MIN), 0.0, -SFN_U_MIN * SFN_RECT_W / (SFN_U_MAX - SFN_U_MIN)],
+            [0.0, SFN_RECT_H / (SFN_V_MAX - SFN_V_MIN), -SFN_V_MIN * SFN_RECT_H / (SFN_V_MAX - SFN_V_MIN)],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+)
 
 _CANON_KEY_QUADS: Dict[int, np.ndarray] = build_canonical_key_quads_norm()
 _BLACK_MIDIS: Set[int] = {int(s[0]) for s in BLACK_SPECS}
@@ -1267,7 +1289,337 @@ def extract_stage_val_full(
 
 
 # ---------------------------------------------------------------------------
-# Helpers & v3.1 Main Training Loop (imports v3.1 architecture/aug/losses/cal from metal)
+# Diffuse Room Lighting Extraction (desk lamp OFF, e.g. browser_session_083634)
+# ---------------------------------------------------------------------------
+def _recover_homography_from_keys(keys_res: Any) -> Optional[np.ndarray]:
+    src_pts: List[List[float]] = []
+    dst_pts: List[List[float]] = []
+    keys_by_midi = getattr(keys_res, "keys_by_midi", {}) or {}
+    for midi, _name, w_idx in WHITE_SPECS:
+        k = keys_by_midi.get(midi)
+        if k is None or getattr(k, "occluded", False) or getattr(k, "confidence", 0.0) < 0.45:
+            continue
+        q = getattr(k, "quad_px", None)
+        if q is None or np.asarray(q).shape != (4, 2):
+            continue
+        u0 = PIANO_U0 + w_idx * IKT_WHITE_W_U
+        u1 = u0 + IKT_WHITE_W_U
+        src_pts.extend([[u0, PIANO_V0], [u1, PIANO_V0], [u1, PIANO_V1], [u0, PIANO_V1]])
+        dst_pts.extend(np.asarray(q, dtype=np.float64).tolist())
+    if len(src_pts) < 12:
+        src_pts.clear()
+        dst_pts.clear()
+        for midi, _name, w_idx in WHITE_SPECS:
+            k = keys_by_midi.get(midi)
+            if k is None:
+                continue
+            q = getattr(k, "quad_px", None)
+            if q is None or np.asarray(q).shape != (4, 2):
+                continue
+            u0 = PIANO_U0 + w_idx * IKT_WHITE_W_U
+            u1 = u0 + IKT_WHITE_W_U
+            src_pts.extend([[u0, PIANO_V0], [u1, PIANO_V0], [u1, PIANO_V1], [u0, PIANO_V1]])
+            dst_pts.extend(np.asarray(q, dtype=np.float64).tolist())
+    if len(src_pts) < 8:
+        return None
+    H, _ = cv2.findHomography(np.asarray(src_pts, dtype=np.float64), np.asarray(dst_pts, dtype=np.float64), method=0)
+    if H is None or H.shape != (3, 3) or not np.all(np.isfinite(H)) or abs(float(np.linalg.det(H))) < 1e-9:
+        return None
+    return H.astype(np.float64)
+
+
+class _SheetFingerNetRunner:
+    """Minimal LiteRT runner for `sheet_finger_net.tflite` matching browser decode."""
+
+    def __init__(self, model_path: Path, meta_path: Path) -> None:
+        from ai_edge_litert.interpreter import Interpreter as LiteRTInterpreter  # type: ignore
+
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        self.rect_w = int(meta.get("rect_w", SFN_RECT_W))
+        self.rect_h = int(meta.get("rect_h", SFN_RECT_H))
+        self.u_min = float(meta.get("u_min", SFN_U_MIN))
+        self.u_span = float(meta.get("u_max", SFN_U_MAX)) - self.u_min
+        self.v_min = float(meta.get("v_min", SFN_V_MIN))
+        self.v_span = float(meta.get("v_max", SFN_V_MAX)) - self.v_min
+        self.soft_3x3 = bool(meta.get("soft_3x3_decode", True))
+        self.thresh = float(meta.get("calibrated_threshold", 0.5))
+
+        self.interp = LiteRTInterpreter(model_path=str(model_path), num_threads=2)
+        self.interp.allocate_tensors()
+        self.in_idx = int(self.interp.get_input_details()[0]["index"])
+        self.out_idx = int(self.interp.get_output_details()[0]["index"])
+
+    def detect(self, frame_bgr: np.ndarray, H_norm_to_px: np.ndarray) -> List[Dict[str, Any]]:
+        H_dst_to_src = H_norm_to_px @ SFN_CANON_NORM_FROM_RECT
+        rect_bgr = cv2.warpPerspective(
+            frame_bgr,
+            H_dst_to_src,
+            (self.rect_w, self.rect_h),
+            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(235, 235, 235),
+        )
+        rect_rgb = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        self.interp.set_tensor(self.in_idx, rect_rgb[None, :, :, :])
+        self.interp.invoke()
+        grid = np.asarray(self.interp.get_tensor(self.out_idx)[0], dtype=np.float32)
+        logits = grid[:, :, 0]
+        probs = _sigmoid(logits)
+
+        H, W, _ = grid.shape
+        padded = np.pad(probs, 1, mode="edge")
+        is_max = np.ones_like(probs, dtype=bool)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                is_max &= probs >= padded[1 + dy : 1 + dy + H, 1 + dx : 1 + dx + W]
+        ys, xs = np.where(is_max & (probs > self.thresh))
+        if len(xs) == 0:
+            return []
+
+        order = np.argsort(-probs[ys, xs])
+        stride_x = self.rect_w / float(W)
+        stride_y = self.rect_h / float(H)
+        inv_rw = self.u_span / float(self.rect_w)
+        inv_rh = self.v_span / float(self.rect_h)
+        accepted: List[Dict[str, Any]] = []
+        for idx in order:
+            gy, gx = int(ys[idx]), int(xs[idx])
+            score = float(probs[gy, gx])
+            if self.soft_3x3:
+                y0, y1 = max(0, gy - 1), min(H - 1, gy + 1)
+                x0, x1 = max(0, gx - 1), min(W - 1, gx + 1)
+                sub = grid[y0 : y1 + 1, x0 : x1 + 1, :]
+                lv = 2.0 * sub[:, :, 0]
+                w = np.exp(lv - float(np.max(lv)))
+                w /= max(float(np.sum(w)), 1e-12)
+                ny_g, nx_g = np.meshgrid(np.arange(y0, y1 + 1), np.arange(x0, x1 + 1), indexing="ij")
+                tip_rx = float(np.sum(w * (nx_g + np.clip(sub[:, :, 1], -1.1, 2.1)) * stride_x))
+                tip_ry = float(np.sum(w * (ny_g + np.clip(sub[:, :, 2], -1.1, 2.1)) * stride_y))
+                dip_du = float(np.sum(w * sub[:, :, 3]))
+                dip_dv = float(np.sum(w * sub[:, :, 4]))
+            else:
+                tip_rx = (gx + float(np.clip(grid[gy, gx, 1], -0.5, 1.5))) * stride_x
+                tip_ry = (gy + float(np.clip(grid[gy, gx, 2], -0.5, 1.5))) * stride_y
+                dip_du = float(grid[gy, gx, 3])
+                dip_dv = float(grid[gy, gx, 4])
+
+            tip_u = self.u_min + (tip_rx + 0.5) * inv_rw
+            tip_v = self.v_min + (tip_ry + 0.5) * inv_rh
+            dip_u = tip_u + dip_du
+            dip_v = tip_v + dip_dv
+            if any(math.hypot(tip_rx - p["rx"], tip_ry - p["ry"]) < 6.0 for p in accepted):
+                continue
+            pts_uv = np.array([[[tip_u, tip_v]], [[dip_u, dip_v]]], dtype=np.float64)
+            pts_px = cv2.perspectiveTransform(pts_uv, H_norm_to_px).reshape(2, 2)
+            if not np.all(np.isfinite(pts_px)):
+                continue
+            tip_px = pts_px[0].astype(np.float32)
+            dip_px = pts_px[1].astype(np.float32)
+            fscale = float(np.clip(np.linalg.norm(tip_px - dip_px), 12.0, 48.0))
+            accepted.append(
+                {
+                    "score": score,
+                    "rx": tip_rx,
+                    "ry": tip_ry,
+                    "u": tip_u,
+                    "v": tip_v,
+                    "tip_px": tip_px,
+                    "dip_px": dip_px,
+                    "finger_scale_px": fscale,
+                }
+            )
+            if len(accepted) >= 6:
+                break
+        return accepted
+
+
+def extract_diffuse_session_splits(
+    video_path: Path,
+    sfn_model_path: Path,
+    sfn_meta_path: Path,
+    cache_dir: Path,
+    *,
+    seed: int = 42,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+    """Extract time-disjoint train & held-out val diffuse-lighting crops from `raw_cam.webm`.
+
+    Verified time windows on `browser_session_20261213_083634`:
+      - Hover (finger airborne above keys, y=0):
+          train: t in [16.45, 17.40]s | held-out val: t in [17.50, 18.60]s
+      - Touch (finger pressing C4 midi=60, y=1):
+          train: t in [19.80, 21.60]s | held-out val: t in [21.75, 23.80]s
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key_str = f"diffuse:{video_path}:v32_time_split_480_720"
+    cache_file = cache_dir / f"diffuse_{hashlib.sha1(key_str.encode()).hexdigest()[:12]}.npz"
+    if cache_file.exists():
+        d = np.load(cache_file)
+        tr = {k[3:]: d[k] for k in d.files if k.startswith("tr_")}
+        va = {k[3:]: d[k] for k in d.files if k.startswith("va_")}
+        print(
+            f"[Diffuse] Loaded cached {cache_file.name}: "
+            f"train N={len(tr['y'])} (pos={int(tr['y'].sum())}, neg={int((tr['y']==0).sum())}) | "
+            f"val N={len(va['y'])} (pos={int(va['y'].sum())}, neg={int((va['y']==0).sum())})"
+        )
+        return tr, va
+
+    src_path = video_path
+    if not src_path.exists():
+        alt = Path("/tmp/rec_083634.webm")
+        if alt.exists():
+            src_path = alt
+        else:
+            raise FileNotFoundError(f"Diffuse video not found at {video_path} or {alt}")
+
+    cap = cv2.VideoCapture(str(src_path))
+    raw_frames: List[Tuple[int, float, np.ndarray]] = []
+    fi = 0
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        t_s = float(cap.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0
+        if t_s > 24.2:
+            break
+        if t_s >= 10.0:
+            raw_frames.append((fi, t_s, fr))
+        fi += 1
+    cap.release()
+    if not raw_frames:
+        raise RuntimeError(f"No frames decoded from {src_path}")
+
+    sfn = _SheetFingerNetRunner(sfn_model_path, sfn_meta_path)
+    rng = np.random.default_rng(seed)
+
+    def _collect_for_widths(widths: Sequence[int], is_train: bool) -> Dict[str, np.ndarray]:
+        crops_l: List[np.ndarray] = []
+        phys_l: List[np.ndarray] = []
+        masks_l: List[np.ndarray] = []
+        y_l: List[int] = []
+        w_l: List[float] = []
+        bent_l: List[int] = []
+        black_l: List[int] = []
+        hover_l: List[int] = []
+
+        for width in widths:
+            ikt = IndividualKeyTracker()
+            last_H = None
+            last_res = None
+            for _fi, t_s, fr in raw_frames:
+                h0, w0 = fr.shape[:2]
+                nh = int(round(h0 * (float(width) / float(w0)) / 2.0) * 2)
+                fr_s = cv2.resize(fr, (int(width), nh), interpolation=cv2.INTER_AREA)
+                res = ikt.update(fr_s, None)
+                H = _recover_homography_from_keys(res)
+                if H is not None:
+                    last_H = H
+                    last_res = res
+
+                if is_train:
+                    is_hov = 16.45 <= t_s <= 17.40
+                    is_tch = 19.80 <= t_s <= 21.60
+                else:
+                    is_hov = 17.50 <= t_s <= 18.60
+                    is_tch = 21.75 <= t_s <= 23.80
+                if not (is_hov or is_tch) or last_H is None or last_res is None:
+                    continue
+
+                dets = sfn.detect(fr_s, last_H)
+                for d in dets:
+                    if not (0.05 <= d["u"] <= 0.95 and 0.15 <= d["v"] <= 0.95):
+                        continue
+                    hit = ikt.map_point_px(float(d["tip_px"][0]), float(d["tip_px"][1]), last_res)
+                    midi = int(hit.midi) if hit is not None else None
+                    if is_tch and midi != 60:
+                        continue
+                    if is_hov and midi not in (60, 62, 64):
+                        continue
+                    kq = (
+                        last_res.keys_by_midi[midi].quad_px.astype(np.float32)
+                        if (midi is not None and midi in last_res.keys_by_midi and last_res.keys_by_midi[midi].quad_px is not None)
+                        else None
+                    )
+                    y_val = 1 if is_tch else 0
+                    b_modes = ("none", "arch") if is_train else ("none",)
+                    n_jit = 2 if is_train else 1
+
+                    for bm in b_modes:
+                        if bm == "none":
+                            work_fr = fr_s
+                            is_bent = 0
+                        else:
+                            work_fr = apply_paper_bend_warp(fr_s, bm, strength=0.85)
+                            is_bent = 1
+                        fh_w, fw_w = work_fr.shape[:2]
+
+                        for ji in range(n_jit):
+                            tip = d["tip_px"].copy()
+                            dip = d["dip_px"].copy()
+                            s_px = float(d["finger_scale_px"])
+                            kq_w = kq.copy() if kq is not None else None
+                            if bm != "none":
+                                tip = warp_points_forward(tip.reshape(1, 2), fw_w, fh_w, bm, strength=0.85)[0]
+                                dip = warp_points_forward(dip.reshape(1, 2), fw_w, fh_w, bm, strength=0.85)[0]
+                                if kq_w is not None:
+                                    kq_w = warp_points_forward(kq_w, fw_w, fh_w, bm, strength=0.85)
+                            if is_train and ji > 0:
+                                jit = rng.uniform(-0.08, 0.08, size=2).astype(np.float32) * s_px
+                                tip = tip + jit
+                                dip = dip + jit * 0.5
+                                s_px = float(s_px * rng.uniform(0.92, 1.09))
+                            use_kq = kq_w if (not is_train or rng.random() > 0.20) else None
+                            crop, phys, pmask = extract_bent_contact_shadow_crop(
+                                work_fr,
+                                tip_px=tip,
+                                dip_px=dip,
+                                key_quad_px=use_kq,
+                                finger_scale_px=s_px,
+                            )
+                            crops_l.append(crop)
+                            phys_l.append(phys)
+                            masks_l.append(pmask if y_val == 1 else np.zeros_like(pmask))
+                            y_l.append(y_val)
+                            w_l.append(2.5 if y_val == 1 else 2.8)
+                            bent_l.append(is_bent)
+                            black_l.append(0)
+                            hover_l.append(1 if y_val == 0 else 0)
+
+        if not y_l:
+            return empty_dataset_dict()
+        return {
+            "crops": np.stack(crops_l, axis=0).astype(np.float32),
+            "phys": np.stack(phys_l, axis=0).astype(np.float32),
+            "masks": np.stack(masks_l, axis=0).astype(np.float32),
+            "y": np.array(y_l, dtype=np.float32),
+            "weights": np.array(w_l, dtype=np.float32),
+            "is_bent": np.array(bent_l, dtype=np.int32),
+            "is_black_key": np.array(black_l, dtype=np.int32),
+            "is_hover_trap": np.array(hover_l, dtype=np.int32),
+        }
+
+    tr = _collect_for_widths((480, 640, 720, 960), is_train=True)
+    va = _collect_for_widths((480, 720), is_train=False)
+    if len(tr["y"]) == 0 or len(va["y"]) == 0:
+        raise RuntimeError(f"Empty diffuse split: train={len(tr['y'])}, val={len(va['y'])}")
+
+    packed: Dict[str, np.ndarray] = {}
+    for k, v in tr.items():
+        packed[f"tr_{k}"] = v
+    for k, v in va.items():
+        packed[f"va_{k}"] = v
+    np.savez_compressed(cache_file, **packed)
+    print(
+        f"[Diffuse] Extracted {src_path.name}: "
+        f"train N={len(tr['y'])} (pos={int(tr['y'].sum())}, neg={int((tr['y']==0).sum())}) | "
+        f"val N={len(va['y'])} (pos={int(va['y'].sum())}, neg={int((va['y']==0).sum())})"
+    )
+    return tr, va
+
+
+# ---------------------------------------------------------------------------
+# Helpers & v3.2 Main Training Loop (diffuse aug + static batch=1 export)
 # ---------------------------------------------------------------------------
 def _concat_splits(splits: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
     non_empty = [s for s in splits if len(s.get("y", [])) > 0]
@@ -1277,11 +1629,332 @@ def _concat_splits(splits: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndar
     return {k: np.concatenate([s[k] for s in non_empty], axis=0) for k in keys}
 
 
+def build_diffuse_augmented_dataset_v32(
+    tf: Any,
+    data: Dict[str, np.ndarray],
+    *,
+    batch_size: int = 128,
+    override_weights: Optional[np.ndarray] = None,
+    source_domain: Optional[np.ndarray] = None,
+    diffuse_aug_prob: float = 0.36,
+    mixup_prob: float = 0.25,
+) -> Any:
+    """Wrap v3.1 augmentation with diffuse-ambient/no-lamp photometric aug + same-key MixUp."""
+    ds = build_augmented_dataset_v3(
+        tf,
+        data,
+        batch_size=batch_size,
+        training=True,
+        override_weights=override_weights,
+        source_domain=source_domain,
+        mixup_prob=0.0,
+    )
+
+    @tf.function
+    def _diffuse_and_mixup(inputs: Dict[str, Any], targets: Dict[str, Any], sample_w: Dict[str, Any]):
+        crop = inputs["crop"]
+        p = inputs["phys"]
+        y_lbl = targets["contact_logit"]
+        m_tgt = targets["shadow_mask"]
+        w_c = sample_w["contact_logit"]
+        w_m = sample_w["shadow_mask"]
+        B = tf.shape(crop)[0]
+
+        # Diffuse-ambient / no-lamp photometric aug applied uniformly to BOTH touch & hover
+        diff_on = tf.cast(tf.random.uniform([B]) < diffuse_aug_prob, tf.float32)
+        d_4d = diff_on[:, None, None, None]
+        d_3d = diff_on[:, None, None]
+        d_1d = diff_on
+
+        d_scale = tf.random.uniform([B, 1, 1], 0.34, 0.68)
+        dp_scale = 0.38 + 0.34 * d_scale
+        amb_lift = tf.random.uniform([B, 1, 1], 0.05, 0.16)
+
+        rgb = crop[:, :, :, 0:3]
+        sh_op = crop[:, :, :, 3]
+        pen_sh = crop[:, :, :, 4]
+        core_z = crop[:, :, :, 5]
+        seam_g = crop[:, :, :, 6]
+        geom = crop[:, :, :, 7]
+
+        rgb_d = tf.clip_by_value(rgb + (1.0 - rgb) * amb_lift[:, :, :, None], 0.0, 1.0)
+        sh_op_d = tf.clip_by_value(sh_op * d_scale + 0.02, 0.0, 1.0)
+        core_z_d = tf.clip_by_value(core_z * d_scale + 0.02, 0.0, 1.0)
+        pen_sh_d = tf.clip_by_value(pen_sh * dp_scale, 0.0, 1.0)
+        seam_g_d = tf.clip_by_value(seam_g * dp_scale, 0.0, 1.0)
+
+        rgb = rgb * (1.0 - d_4d) + rgb_d * d_4d
+        sh_op = sh_op * (1.0 - d_3d) + sh_op_d * d_3d
+        core_z = core_z * (1.0 - d_3d) + core_z_d * d_3d
+        pen_sh = pen_sh * (1.0 - d_3d) + pen_sh_d * d_3d
+        seam_g = seam_g * (1.0 - d_3d) + seam_g_d * d_3d
+        crop = tf.stack(
+            [rgb[:, :, :, 0], rgb[:, :, :, 1], rgb[:, :, :, 2], sh_op, pen_sh, core_z, seam_g, geom],
+            axis=-1,
+        )
+
+        ds_1d = d_scale[:, 0, 0]
+        dps_1d = dp_scale[:, 0, 0]
+        p_d = tf.stack(
+            [
+                tf.clip_by_value(p[:, 0] * ds_1d + 0.015, 0.0, 1.0),
+                tf.clip_by_value(p[:, 1] * dps_1d, 0.0, 1.0),
+                tf.clip_by_value(p[:, 2] + (1.0 - p[:, 2]) * 0.14, 0.0, 1.0),
+                tf.clip_by_value(p[:, 3] * ds_1d - 0.035, -1.0, 1.0),
+                tf.clip_by_value(p[:, 4] * dps_1d, 0.0, 1.0),
+                p[:, 5],
+            ],
+            axis=-1,
+        )
+        p = p * (1.0 - d_1d[:, None]) + p_d * d_1d[:, None]
+
+        # Same-key-type MixUp (Beta(0.35, 0.35))
+        if mixup_prob > 0.0:
+            perm_idx = tf.random.shuffle(tf.range(B))
+            g1 = tf.random.gamma([B, 1], alpha=0.35)
+            g2 = tf.random.gamma([B, 1], alpha=0.35)
+            lam_beta = g1 / tf.maximum(g1 + g2, 1e-6)
+            use_mix = tf.random.uniform([B, 1]) < mixup_prob
+            same_key = tf.abs(p[:, 5:6] - tf.gather(p[:, 5:6], perm_idx)) < 0.5
+            lam = tf.where(tf.logical_and(use_mix, same_key), lam_beta, tf.ones_like(lam_beta))
+            lam_4d = lam[:, :, None, None]
+            lam_1d = lam[:, 0]
+            crop = lam_4d * crop + (1.0 - lam_4d) * tf.gather(crop, perm_idx)
+            p = lam * p + (1.0 - lam) * tf.gather(p, perm_idx)
+            y_lbl = lam * y_lbl + (1.0 - lam) * tf.gather(y_lbl, perm_idx)
+            m_tgt = lam_4d * m_tgt + (1.0 - lam_4d) * tf.gather(m_tgt, perm_idx)
+            w_c = lam_1d * w_c + (1.0 - lam_1d) * tf.gather(w_c, perm_idx)
+            w_m = lam_1d * w_m + (1.0 - lam_1d) * tf.gather(w_m, perm_idx)
+
+        return (
+            {"crop": crop, "phys": p},
+            {"contact_logit": y_lbl, "shadow_mask": m_tgt},
+            {"contact_logit": w_c, "shadow_mask": w_m},
+        )
+
+    return ds.map(_diffuse_and_mixup, num_parallel_calls=tf.data.AUTOTUNE)
+
+
+def export_tflite_models(
+    tf: Any,
+    model: Any,
+    rep_crops: np.ndarray,
+    rep_phys: np.ndarray,
+    fp32_path: Path,
+    int8_path: Path,
+) -> Dict[str, Any]:
+    """Export static batch=1 FP32 and full-INT8 TFLite FlatBuffers via frozen concrete function."""
+    from tensorflow.python.framework.convert_to_constants import convert_variables_to_constants_v2  # type: ignore
+
+    fp32_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @tf.function(
+        input_signature=[
+            tf.TensorSpec(shape=[1, CROP_SIZE, CROP_SIZE, CROP_CHANNELS], dtype=tf.float32, name="crop"),
+            tf.TensorSpec(shape=[1, PHYS_DIM], dtype=tf.float32, name="phys"),
+        ]
+    )
+    def _serving_fn(crop: Any, phys: Any) -> Any:
+        out = model({"crop": crop, "phys": phys}, training=False)
+        return [out["contact_logit"], out["shadow_mask"]]
+
+    concrete_fn = _serving_fn.get_concrete_function()
+    frozen_fn = convert_variables_to_constants_v2(concrete_fn)
+
+    # 1. FP32 TFLite
+    conv_fp32 = tf.lite.TFLiteConverter.from_concrete_functions([frozen_fn])
+    conv_fp32.optimizations = []
+    conv_fp32.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
+    tflite_fp32 = conv_fp32.convert()
+    fp32_path.write_bytes(tflite_fp32)
+
+    # 2. Full INT8 Quantized TFLite (float32 I/O + int8 internal weights & activations)
+    if len(rep_crops) == 0:
+        raise ValueError("Representative dataset (rep_crops) must be non-empty for INT8 export")
+    n_rep = min(240, len(rep_crops))
+    rng = np.random.default_rng(123)
+    rep_idx = rng.choice(len(rep_crops), size=n_rep, replace=False)
+
+    def _rep_gen():
+        for i in rep_idx:
+            yield [
+                rep_crops[i : i + 1].astype(np.float32),
+                rep_phys[i : i + 1].astype(np.float32),
+            ]
+
+    conv_int8 = tf.lite.TFLiteConverter.from_concrete_functions([frozen_fn])
+    conv_int8.optimizations = [tf.lite.Optimize.DEFAULT]
+    conv_int8.representative_dataset = _rep_gen
+    conv_int8.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+    conv_int8.inference_input_type = tf.float32
+    conv_int8.inference_output_type = tf.float32
+    try:
+        tflite_int8 = conv_int8.convert()
+        int8_mode = "full_int8_float_io"
+    except Exception as exc:
+        print(f"[Export] Full INT8 fallback ({exc}); using dynamic-range int8")
+        conv_fb = tf.lite.TFLiteConverter.from_concrete_functions([frozen_fn])
+        conv_fb.optimizations = [tf.lite.Optimize.DEFAULT]
+        tflite_int8 = conv_fb.convert()
+        int8_mode = "dynamic_range_int8"
+    int8_path.write_bytes(tflite_int8)
+
+    try:
+        from ai_edge_litert.interpreter import Interpreter as _Interp  # type: ignore
+    except Exception:
+        _Interp = tf.lite.Interpreter
+
+    def _verify_flatbuffer(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+        interp = _Interp(model_path=str(path), num_threads=1)
+        interp.allocate_tensors()
+        in_det = [
+            {
+                "name": d["name"],
+                "shape": [int(x) for x in d["shape"]],
+                "shape_signature": [int(x) for x in d["shape_signature"]],
+                "dtype": str(d["dtype"]),
+            }
+            for d in interp.get_input_details()
+        ]
+        out_det = [
+            {
+                "name": d["name"],
+                "shape": [int(x) for x in d["shape"]],
+                "shape_signature": [int(x) for x in d["shape_signature"]],
+                "dtype": str(d["dtype"]),
+            }
+            for d in interp.get_output_details()
+        ]
+        for d in in_det + out_det:
+            if -1 in d["shape_signature"] or -1 in d["shape"]:
+                raise RuntimeError(f"Dynamic -1 shape in {path.name}: {d}")
+        ops = sorted({str(op.get("op_name", "")) for op in interp._get_ops_details()}) if hasattr(interp, "_get_ops_details") else []
+        bad_ops = [op for op in ops if any(bad in op.upper() for bad in ("FLEX", "CUSTOM", "VAR_HANDLE", "READ_VARIABLE"))]
+        if bad_ops:
+            raise RuntimeError(f"Forbidden ops in {path.name}: {bad_ops}")
+        for d in interp.get_input_details():
+            interp.set_tensor(d["index"], np.zeros(d["shape"], dtype=np.float32))
+        interp.invoke()
+        return in_det, out_det, ops
+
+    in_det, out_det, fp32_ops = _verify_flatbuffer(fp32_path)
+    in_det_q, out_det_q, int8_ops = _verify_flatbuffer(int8_path)
+    return {
+        "fp32_bytes": len(tflite_fp32),
+        "int8_bytes": len(tflite_int8),
+        "int8_quant_mode": int8_mode,
+        "inputs": in_det,
+        "outputs": out_det,
+        "int8_inputs": in_det_q,
+        "int8_outputs": out_det_q,
+        "fp32_ops": fp32_ops,
+        "int8_ops": int8_ops,
+    }
+
+
+def fit_v32_calibration_and_thresholds(
+    val_logits_1815: np.ndarray,
+    val_y_1815: np.ndarray,
+    val_dark_1815: np.ndarray,
+    val_logits_stage: np.ndarray,
+    val_y_stage: np.ndarray,
+    val_dark_stage: np.ndarray,
+    val_logits_diffuse: np.ndarray,
+    val_y_diffuse: np.ndarray,
+    val_dark_diffuse: np.ndarray,
+) -> Dict[str, Any]:
+    """Fit Platt calibration `(T >= 0.55, bias)` and thresholds balancing 1815, stage_blue, and diffuse."""
+    logits = np.concatenate([val_logits_1815, val_logits_stage, val_logits_diffuse], axis=0).astype(np.float64)
+    y = (np.concatenate([val_y_1815, val_y_stage, val_y_diffuse], axis=0) > 0.5).astype(np.float64)
+    blk = np.concatenate([val_dark_1815, val_dark_stage, val_dark_diffuse], axis=0).astype(bool)
+
+    n1 = len(val_y_1815)
+    n2 = len(val_y_stage)
+    n3 = len(val_y_diffuse)
+    w_parts = [np.full(n1, 0.65 / max(n1, 1), dtype=np.float64)]
+    if n2 > 0:
+        w_parts.append(np.full(n2, 0.20 / float(n2), dtype=np.float64))
+    if n3 > 0:
+        w_parts.append(np.full(n3, 0.15 / float(n3), dtype=np.float64))
+    w = np.concatenate(w_parts, axis=0)
+    w /= max(float(np.mean(w)), 1e-9)
+
+    def _fit_platt(mask: np.ndarray, prior_t: Optional[float] = None, prior_b: Optional[float] = None, l2_p: float = 0.01) -> Tuple[float, float]:
+        l_s = logits[mask]
+        y_s = y[mask]
+        w_s = w[mask] / max(float(np.mean(w[mask])), 1e-9)
+        best_t, best_b, best_obj = 0.85, 0.0, float("inf")
+        t_ref = 0.85 if prior_t is None else prior_t
+        b_ref = 0.0 if prior_b is None else prior_b
+        for t_cand in np.linspace(0.55, 2.40, 75):
+            for b_cand in np.linspace(-3.5, 4.0, 151):
+                probs = np.clip(_sigmoid((l_s + b_cand) / t_cand), 1e-6, 1.0 - 1e-6)
+                nll = -float(np.mean(w_s * (y_s * np.log(probs) + (1.0 - y_s) * np.log(1.0 - probs))))
+                prior = l2_p * ((t_cand - t_ref) ** 2 + 0.15 * (b_cand - b_ref) ** 2)
+                if nll + prior < best_obj:
+                    best_obj = nll + prior
+                    best_t = float(t_cand)
+                    best_b = float(b_cand)
+        return best_t, best_b
+
+    g_T, g_bias = _fit_platt(np.ones(len(y), dtype=bool), l2_p=0.008)
+    t_w, b_w = _fit_platt(~blk, prior_t=g_T, prior_b=g_bias, l2_p=0.010)
+    if int(np.sum(blk)) >= 25 and int(np.sum(y[blk] > 0.5)) >= 5 and int(np.sum(y[blk] <= 0.5)) >= 5:
+        t_b, b_b = _fit_platt(blk, prior_t=g_T, prior_b=g_bias, l2_p=0.025)
+    else:
+        t_b, b_b = g_T, g_bias
+
+    probs_per_key = np.where(blk, _sigmoid((logits + b_b) / t_b), _sigmoid((logits + b_w) / t_w))
+    probs_global = _sigmoid((logits + g_bias) / g_T)
+
+    def _best_thr(probs_arr: np.ndarray, key_mask: Optional[np.ndarray]) -> float:
+        m_all = np.ones(len(y), dtype=bool) if key_mask is None else key_mask
+        m1 = m_all[:n1]
+        m2 = m_all[n1 : n1 + n2]
+        m3 = m_all[n1 + n2 :]
+        best_thr, best_obj = 0.55, -1e9
+        for thr in np.linspace(0.35, 0.72, 75):
+            obj = 0.0
+            if int(np.sum(m1)) >= 10:
+                ma = compute_binary_metrics(y[:n1][m1], probs_arr[:n1][m1], float(thr))
+                obj += 0.50 * ma["f1"] - 0.55 * max(0.0, ma["hover_fpr"] - 0.045)
+            if n2 > 0 and int(np.sum(m2)) >= 10 and int(np.sum(y[n1 : n1 + n2][m2] > 0.5)) >= 3:
+                mb = compute_binary_metrics(y[n1 : n1 + n2][m2], probs_arr[n1 : n1 + n2][m2], float(thr))
+                obj += 0.25 * mb["f1"] - 0.30 * max(0.0, mb["hover_fpr"] - 0.090)
+            if n3 > 0 and int(np.sum(m3)) >= 4 and int(np.sum(y[n1 + n2 :][m3] > 0.5)) >= 2:
+                mc = compute_binary_metrics(y[n1 + n2 :][m3], probs_arr[n1 + n2 :][m3], float(thr))
+                obj += 0.25 * mc["f1"] - 0.50 * max(0.0, mc["hover_fpr"] - 0.050)
+            if obj > best_obj:
+                best_obj = obj
+                best_thr = float(thr)
+        return best_thr
+
+    g_thr = _best_thr(probs_global, None)
+    thr_w = _best_thr(probs_per_key, ~blk)
+    thr_b = _best_thr(probs_per_key, blk) if int(np.sum(blk)) >= 25 else g_thr
+
+    return {
+        "temperature": g_T,
+        "logit_bias": g_bias,
+        "threshold": g_thr,
+        "temperature_white": t_w,
+        "logit_bias_white": b_w,
+        "threshold_white": thr_w,
+        "temperature_black": t_b,
+        "logit_bias_black": b_b,
+        "threshold_black": thr_b,
+        "probs_per_key": probs_per_key,
+    }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v3.1 on Colab A100")
+    parser = argparse.ArgumentParser(description="Train BentContactShadowNet v3.2 (diffuse + static batch=1) on Colab A100")
     parser.add_argument("--npz-path", type=Path, default=DEFAULT_NPZ_PATH)
     parser.add_argument("--live-train-session-dir", type=Path, default=DEFAULT_LIVE_TRAIN_SESSION_DIR)
     parser.add_argument("--stage-session-dir", type=Path, default=DEFAULT_STAGE_SESSION_DIR)
+    parser.add_argument("--diffuse-video-path", type=Path, default=DEFAULT_DIFFUSE_VIDEO_PATH)
+    parser.add_argument("--sfn-model-path", type=Path, default=DEFAULT_SFN_MODEL_PATH)
+    parser.add_argument("--sfn-meta-path", type=Path, default=DEFAULT_SFN_META_PATH)
     parser.add_argument("--hand-task-path", type=Path, default=DEFAULT_HAND_TASK_PATH)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument("--drive-out-dir", type=Path, default=DEFAULT_DRIVE_OUT_DIR)
@@ -1290,7 +1963,7 @@ def main() -> int:
         type=Path,
         default=Path(tempfile.gettempdir()) / "bent_contact_shadow_colab_v3_cache",
     )
-    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--epochs", type=int, default=24)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1.0e-3)
     parser.add_argument("--seed", type=int, default=42)
@@ -1319,6 +1992,7 @@ def main() -> int:
     print(f"[{MODEL_VERSION}] TensorFlow {tf.__version__} | Device: {device_label} ({device_str})")
     print(f"  NPZ dataset   : {args.npz_path}")
     print(f"  Live train    : {args.live_train_session_dir}")
+    print(f"  Diffuse train : {args.diffuse_video_path}")
     print(f"  Unseen stage  : {args.stage_session_dir} (100% held-out)")
     print("=" * 72)
 
@@ -1363,33 +2037,43 @@ def main() -> int:
         args.cache_dir,
         seed=args.seed + 4,
     )
+    diffuse_train, diffuse_val = extract_diffuse_session_splits(
+        args.diffuse_video_path,
+        args.sfn_model_path,
+        args.sfn_meta_path,
+        args.cache_dir,
+        seed=args.seed + 5,
+    )
 
-    train_data = _concat_splits([train_npz, live_163636])
+    diff_rep = 4
+    diffuse_train_rep = _concat_splits([diffuse_train] * diff_rep)
+    train_data = _concat_splits([train_npz, live_163636, diffuse_train_rep])
     source_domain = np.concatenate(
         [
             np.zeros(len(train_npz["y"]), dtype=np.int32),
             np.ones(len(live_163636["y"]), dtype=np.int32),
+            np.full(len(diffuse_train_rep["y"]), 2, dtype=np.int32),
         ],
         axis=0,
     )
     val_1815_all = _concat_splits([val_1815_flat, val_1815_arch])
-    val_multi_all = _concat_splits([val_1815_flat, val_1815_arch, val_stage_blue])
+    val_multi_all = _concat_splits([val_1815_flat, val_1815_arch, val_stage_blue, diffuse_val])
     if len(train_data["y"]) == 0 or len(val_1815_all["y"]) == 0:
         raise RuntimeError("Empty training or 1815 validation dataset")
 
     print(
         f"[Pool] Combined train N={len(train_data['y'])} "
-        f"(pos={int(train_data['y'].sum())}, neg={int((train_data['y']==0).sum())}) | "
-        f"val_1815={len(val_1815_all['y'])}, val_stage_blue_unseen={len(val_stage_blue['y'])}"
+        f"(pos={int(train_data['y'].sum())}, neg={int((train_data['y']==0).sum())}, diff_rep={len(diffuse_train_rep['y'])}) | "
+        f"val_1815={len(val_1815_all['y'])}, val_stage={len(val_stage_blue['y'])}, val_diffuse={len(diffuse_val['y'])}"
     )
 
     base_train_w = compute_domain_balanced_weights(train_data, source_domain=source_domain)
-    train_ds = build_augmented_dataset_v3(
+    train_ds = build_diffuse_augmented_dataset_v32(
         tf,
         train_data,
         batch_size=args.batch_size,
-        training=True,
         override_weights=base_train_w,
+        source_domain=source_domain,
     )
     val_1815_ds = build_augmented_dataset_v3(tf, val_1815_all, batch_size=args.batch_size, training=False)
     has_stage_val = (
@@ -1402,6 +2086,16 @@ def main() -> int:
         if len(val_stage_blue["y"]) > 0
         else None
     )
+    has_diffuse_val = (
+        len(diffuse_val["y"]) >= 6
+        and int((diffuse_val["y"] > 0.5).sum()) >= 2
+        and int((diffuse_val["y"] <= 0.5).sum()) >= 2
+    )
+    val_diffuse_ds = (
+        build_augmented_dataset_v3(tf, diffuse_val, batch_size=args.batch_size, training=False)
+        if len(diffuse_val["y"]) > 0
+        else None
+    )
 
     is_blk_1815 = (val_1815_all["is_black_key"] == 1) | (val_1815_all["phys"][:, 5] >= 0.5)
     is_blk_stage = (
@@ -1409,7 +2103,12 @@ def main() -> int:
         if len(val_stage_blue["y"]) > 0
         else np.zeros((0,), dtype=bool)
     )
-    is_blk_multi = np.concatenate([is_blk_1815, is_blk_stage], axis=0)
+    is_blk_diffuse = (
+        (diffuse_val["is_black_key"] == 1) | (diffuse_val["phys"][:, 5] >= 0.5)
+        if len(diffuse_val["y"]) > 0
+        else np.zeros((0,), dtype=bool)
+    )
+    is_blk_multi = np.concatenate([is_blk_1815, is_blk_stage, is_blk_diffuse], axis=0)
     has_black_val = (
         int(np.sum(is_blk_multi)) >= 20
         and int(np.sum((val_multi_all["y"] > 0.5) & is_blk_multi)) >= 5
@@ -1419,10 +2118,10 @@ def main() -> int:
     with tf.device(device_str):
         model = build_bent_contact_shadow_net_v3(tf, l2_weight=1e-4)
         total_params = int(model.count_params())
-        print(f"[Model] BentContactShadowNet v3.1 total_params = {total_params:,}")
+        print(f"[Model] BentContactShadowNet v3.2 total_params = {total_params:,}")
 
         steps_per_epoch = max(1, math.ceil(len(train_data["y"]) / float(args.batch_size)))
-        warmup_steps = steps_per_epoch * 3
+        warmup_steps = steps_per_epoch * 2
         total_steps = steps_per_epoch * args.epochs
         cosine_sched = tf.keras.optimizers.schedules.CosineDecay(
             initial_learning_rate=args.lr,
@@ -1473,7 +2172,7 @@ def main() -> int:
 
         def _eval_weights(
             w_list: Optional[List[np.ndarray]],
-        ) -> Tuple[Dict[str, float], float, float, Optional[float], Optional[float], float]:
+        ) -> Tuple[Dict[str, float], float, float, Optional[float], Optional[float], Optional[float], float]:
             if w_list is not None:
                 model.set_weights(w_list)
             preds_1815 = model.predict(val_1815_ds, verbose=0)
@@ -1487,19 +2186,25 @@ def main() -> int:
                 preds_st = model.predict(val_stage_ds, verbose=0)
                 probs_st = _sigmoid(preds_st["contact_logit"].ravel())
                 auc_stage = compute_auroc(val_stage_blue["y"], probs_st)
+            auc_diff: Optional[float] = None
+            if val_diffuse_ds is not None and has_diffuse_val:
+                preds_df = model.predict(val_diffuse_ds, verbose=0)
+                probs_df = _sigmoid(preds_df["contact_logit"].ravel())
+                auc_diff = compute_auroc(diffuse_val["y"], probs_df)
             auc_blk: Optional[float] = None
             if has_black_val:
                 probs_comb = np.concatenate([probs_1815, probs_st], axis=0) if len(probs_st) > 0 else probs_1815
-                y_comb = val_multi_all["y"] if len(probs_st) > 0 else val_1815_all["y"]
-                blk_comb = is_blk_multi if len(probs_st) > 0 else is_blk_1815
+                y_comb = np.concatenate([val_1815_all["y"], val_stage_blue["y"]], axis=0) if len(probs_st) > 0 else val_1815_all["y"]
+                blk_comb = np.concatenate([is_blk_1815, is_blk_stage], axis=0) if len(probs_st) > 0 else is_blk_1815
                 auc_blk = compute_auroc(y_comb[blk_comb], probs_comb[blk_comb])
-            score = compute_multidomain_selection_score(
+            base_score = compute_multidomain_selection_score(
                 auc_flat=auc_flat,
                 auc_arch=auc_arch,
                 auc_black=auc_blk,
                 auc_stage=auc_stage,
             )
-            return m_1815, auc_flat, auc_arch, auc_blk, auc_stage, score
+            score = (0.82 * base_score + 0.18 * auc_diff) if auc_diff is not None else base_score
+            return m_1815, auc_flat, auc_arch, auc_blk, auc_stage, auc_diff, score
 
         class _ValCallback(tf.keras.callbacks.Callback):
             def on_epoch_begin(self, epoch: int, logs: Any = None) -> None:
@@ -1527,31 +2232,41 @@ def main() -> int:
                 tr_loss = float(logs.get("loss", 0.0))
                 raw_weights = [w.copy() for w in self.model.get_weights()]
 
-                m_raw, flat_raw, arch_raw, blk_raw, st_raw, score_raw = _eval_weights(None)
-                qual_raw = (m_raw["auroc"] >= 0.975) and ((st_raw is None) or st_raw >= 0.85)
+                m_raw, flat_raw, arch_raw, blk_raw, st_raw, df_raw, score_raw = _eval_weights(None)
+                qual_raw = (
+                    (m_raw["auroc"] >= 0.975)
+                    and ((st_raw is None) or st_raw >= 0.85)
+                    and ((df_raw is None) or df_raw >= 0.90)
+                )
 
                 chosen_w = raw_weights
-                chosen_m, chosen_flat, chosen_arch, chosen_blk, chosen_st = (
+                chosen_m, chosen_flat, chosen_arch, chosen_blk, chosen_st, chosen_df = (
                     m_raw,
                     flat_raw,
                     arch_raw,
                     blk_raw,
                     st_raw,
+                    df_raw,
                 )
                 chosen_score, chosen_qual, chosen_ema = score_raw, qual_raw, False
 
                 if state["ema_weights"] is not None:
-                    m_ema, flat_ema, arch_ema, blk_ema, st_ema, score_ema = _eval_weights(state["ema_weights"])
-                    qual_ema = (m_ema["auroc"] >= 0.975) and ((st_ema is None) or st_ema >= 0.85)
+                    m_ema, flat_ema, arch_ema, blk_ema, st_ema, df_ema, score_ema = _eval_weights(state["ema_weights"])
+                    qual_ema = (
+                        (m_ema["auroc"] >= 0.975)
+                        and ((st_ema is None) or st_ema >= 0.85)
+                        and ((df_ema is None) or df_ema >= 0.90)
+                    )
                     ema_wins = (qual_ema and not qual_raw) or (qual_ema == qual_raw and score_ema >= score_raw)
                     if ema_wins:
                         chosen_w = [w.copy() for w in state["ema_weights"]]
-                        chosen_m, chosen_flat, chosen_arch, chosen_blk, chosen_st = (
+                        chosen_m, chosen_flat, chosen_arch, chosen_blk, chosen_st, chosen_df = (
                             m_ema,
                             flat_ema,
                             arch_ema,
                             blk_ema,
                             st_ema,
+                            df_ema,
                         )
                         chosen_score, chosen_qual, chosen_ema = score_ema, qual_ema, True
                     self.model.set_weights(raw_weights)
@@ -1571,11 +2286,12 @@ def main() -> int:
                     marker = " *BEST(EMA)*" if chosen_ema else " *BEST*"
                 st_str = f"{chosen_st:.4f}" if chosen_st is not None else "n/a"
                 blk_str = f"{chosen_blk:.4f}" if chosen_blk is not None else "n/a"
+                df_str = f"{chosen_df:.4f}" if chosen_df is not None else "n/a"
                 if ep == 1 or ep % 2 == 0 or ep == args.epochs or marker:
                     print(
                         f"Epoch {ep:02d}/{args.epochs} ({dt_ep:4.2f}s) | loss={tr_loss:.4f} | "
                         f"score={chosen_score:.4f} (flat={chosen_flat:.4f}, arch={chosen_arch:.4f}, "
-                        f"blk={blk_str}, stage={st_str}) | F1_1815={chosen_m['f1']:.4f} | "
+                        f"blk={blk_str}, stage={st_str}, diff={df_str}) | F1_1815={chosen_m['f1']:.4f} | "
                         f"FPR={chosen_m['hover_fpr']*100:.2f}%{marker}",
                         flush=True,
                     )
@@ -1593,12 +2309,12 @@ def main() -> int:
             mined_w = mine_hard_negative_hover_weights(
                 tf, model, train_data, base_train_w, batch_size=max(128, args.batch_size)
             )
-            train_ds_mined = build_augmented_dataset_v3(
+            train_ds_mined = build_diffuse_augmented_dataset_v32(
                 tf,
                 train_data,
                 batch_size=args.batch_size,
-                training=True,
                 override_weights=mined_w,
+                source_domain=source_domain,
             )
             model.fit(
                 train_ds_mined,
@@ -1619,12 +2335,14 @@ def main() -> int:
 
     # Representative dataset strictly from training data (ZERO validation leakage!)
     rep_rng = np.random.default_rng(args.seed + 99)
-    n_rep_npz = min(160, len(train_npz["crops"]))
-    n_rep_live = min(60, len(live_163636["crops"]))
+    n_rep_npz = min(140, len(train_npz["crops"]))
+    n_rep_live = min(55, len(live_163636["crops"]))
+    n_rep_diff = min(45, len(diffuse_train["crops"]))
     sel_npz = rep_rng.choice(len(train_npz["crops"]), size=n_rep_npz, replace=False) if n_rep_npz > 0 else np.zeros((0,), dtype=np.int64)
     sel_live = rep_rng.choice(len(live_163636["crops"]), size=n_rep_live, replace=False) if n_rep_live > 0 else np.zeros((0,), dtype=np.int64)
-    rep_crops = np.concatenate([train_npz["crops"][sel_npz], live_163636["crops"][sel_live]], axis=0)
-    rep_phys = np.concatenate([train_npz["phys"][sel_npz], live_163636["phys"][sel_live]], axis=0)
+    sel_diff = rep_rng.choice(len(diffuse_train["crops"]), size=n_rep_diff, replace=False) if n_rep_diff > 0 else np.zeros((0,), dtype=np.int64)
+    rep_crops = np.concatenate([train_npz["crops"][sel_npz], live_163636["crops"][sel_live], diffuse_train["crops"][sel_diff]], axis=0)
+    rep_phys = np.concatenate([train_npz["phys"][sel_npz], live_163636["phys"][sel_live], diffuse_train["phys"][sel_diff]], axis=0)
     export_info = export_tflite_models(tf, model, rep_crops, rep_phys, fp32_path, int8_path)
 
     # Post-export CPU LiteRT evaluation across all validation domains
@@ -1647,22 +2365,25 @@ def main() -> int:
         val_masks_stage = np.zeros((0, MASK_SIZE, MASK_SIZE, 1), dtype=np.float32)
         val_logits_stage_i8 = np.zeros((0,), dtype=np.float32)
 
-    # Weighted multi-domain global + per-key Platt calibration (1815 80% weight, stage_blue 20% weight)
+    val_logits_diffuse, _ = _eval_exported_tflite(
+        tf, fp32_path, diffuse_val["crops"], diffuse_val["phys"]
+    )
+    val_logits_diffuse_i8, _ = _eval_exported_tflite(
+        tf, int8_path, diffuse_val["crops"], diffuse_val["phys"]
+    )
+
     n_1815 = len(val_1815_all["y"])
     n_stage = len(val_stage_blue["y"])
-    cal_logits = np.concatenate([val_logits_1815, val_logits_stage], axis=0)
-    cal_y = np.concatenate([val_1815_all["y"], val_stage_blue["y"]], axis=0)
-    if n_stage > 0:
-        w_1815 = np.full(n_1815, 0.80 / float(n_1815), dtype=np.float64)
-        w_st = np.full(n_stage, 0.20 / float(n_stage), dtype=np.float64)
-        cal_w = np.concatenate([w_1815, w_st], axis=0)
-    else:
-        cal_w = np.ones(n_1815, dtype=np.float64)
+    n_diff = len(diffuse_val["y"])
 
-    multi_phys_dark = val_multi_all["phys"][:, 5] >= 0.5
-    fit_dark_mask = multi_phys_dark if int(np.sum(multi_phys_dark)) >= 25 else is_blk_multi
-    cal = fit_per_key_calibration_and_thresholds(
-        cal_logits, cal_y, cal_w, fit_dark_mask, n_1815=n_1815
+    dark_1815 = val_1815_all["phys"][:, 5] >= 0.5
+    dark_stage = val_stage_blue["phys"][:, 5] >= 0.5 if n_stage > 0 else np.zeros((0,), dtype=bool)
+    dark_diff = diffuse_val["phys"][:, 5] >= 0.5
+
+    cal = fit_v32_calibration_and_thresholds(
+        val_logits_1815, val_1815_all["y"], dark_1815,
+        val_logits_stage, val_stage_blue["y"], dark_stage,
+        val_logits_diffuse, diffuse_val["y"], dark_diff,
     )
 
     temp_T = float(cal["temperature"])
@@ -1678,10 +2399,9 @@ def main() -> int:
     n_f = len(val_1815_flat["y"])
     probs_multi = cal["probs_per_key"]
     probs_1815 = probs_multi[:n_1815]
-    probs_stage = probs_multi[n_1815:] if n_stage > 0 else np.zeros((0,), dtype=np.float64)
+    probs_stage = probs_multi[n_1815 : n_1815 + n_stage] if n_stage > 0 else np.zeros((0,), dtype=np.float64)
+    probs_diff = probs_multi[n_1815 + n_stage :]
 
-    dark_1815 = val_1815_all["phys"][:, 5] >= 0.5
-    dark_stage = val_stage_blue["phys"][:, 5] >= 0.5 if n_stage > 0 else np.zeros((0,), dtype=bool)
     probs_1815_i8 = np.where(
         dark_1815,
         _sigmoid((val_logits_1815_i8 + b_black) / t_black),
@@ -1695,6 +2415,11 @@ def main() -> int:
         )
         if n_stage > 0
         else np.zeros((0,), dtype=np.float64)
+    )
+    probs_diff_i8 = np.where(
+        dark_diff,
+        _sigmoid((val_logits_diffuse_i8 + b_black) / t_black),
+        _sigmoid((val_logits_diffuse_i8 + b_white) / t_white),
     )
 
     m_cal_all = compute_binary_metrics_per_key(val_1815_all["y"], probs_1815, dark_1815, thr_white, thr_black)
@@ -1721,6 +2446,8 @@ def main() -> int:
         if n_stage > 0
         else {}
     )
+    m_diffuse = compute_binary_metrics_per_key(diffuse_val["y"], probs_diff, dark_diff, thr_white, thr_black)
+    m_diffuse_i8 = compute_binary_metrics_per_key(diffuse_val["y"], probs_diff_i8, dark_diff, thr_white, thr_black)
 
     m_white = (
         compute_binary_metrics(val_multi_all["y"][~is_blk_multi], probs_multi[~is_blk_multi], thr_white)
@@ -1774,6 +2501,18 @@ def main() -> int:
             f"  Stage Blue 145311 (INT8): AUROC={m_stage_i8['auroc']:.4f} | F1={m_stage_i8['f1']:.4f} | "
             f"Prec={m_stage_i8['precision']:.4f} | Rec={m_stage_i8['recall']:.4f} | FPR={m_stage_i8['hover_fpr']*100:.2f}%"
         )
+    diff_pos_p = probs_diff[diffuse_val["y"] > 0.5]
+    diff_neg_p = probs_diff[diffuse_val["y"] <= 0.5]
+    print(
+        f"  Diffuse Val 083634 (FP32): N={n_diff} | AUROC={m_diffuse['auroc']:.4f} | F1={m_diffuse['f1']:.4f} | "
+        f"Rec={m_diffuse['recall']:.4f} | FPR={m_diffuse['hover_fpr']*100:.2f}% | "
+        f"touch_prob=[{diff_pos_p.min():.3f}, {diff_pos_p.mean():.3f}, {diff_pos_p.max():.3f}] | "
+        f"hover_prob=[{diff_neg_p.min():.3f}, {diff_neg_p.mean():.3f}, {diff_neg_p.max():.3f}]"
+    )
+    print(
+        f"  Diffuse Val 083634 (INT8): N={n_diff} | AUROC={m_diffuse_i8['auroc']:.4f} | F1={m_diffuse_i8['f1']:.4f} | "
+        f"Rec={m_diffuse_i8['recall']:.4f} | FPR={m_diffuse_i8['hover_fpr']*100:.2f}%"
+    )
     if m_white:
         print(
             f"  White Keys (multi, FP32): N={int((~is_blk_multi).sum())} | AUROC={m_white['auroc']:.4f} | "
@@ -1801,7 +2540,7 @@ def main() -> int:
 
     meta: Dict[str, Any] = {
         "version": MODEL_VERSION,
-        "architecture": "BentContactShadowNet-v3.1",
+        "architecture": "BentContactShadowNet-v3.2",
         "params": total_params,
         "device": device_label,
         "tf_device": device_str,
@@ -1814,15 +2553,17 @@ def main() -> int:
         "epochs": args.epochs,
         "dataset_source": str(args.npz_path),
         "live_train_session_source": str(args.live_train_session_dir),
+        "diffuse_train_source": str(args.diffuse_video_path),
         "stage_session_source": str(args.stage_session_dir),
-        "train_sessions": list(DEFAULT_TRAIN_SESSIONS) + ["session_20261212_163636"],
-        "val_sessions": ["session_20261202_1815", "session_20261212_145311_full_unseen"],
+        "train_sessions": list(DEFAULT_TRAIN_SESSIONS) + ["session_20261212_163636", "browser_session_20261213_083634_train_split"],
+        "val_sessions": ["session_20261202_1815", "session_20261212_145311_full_unseen", "browser_session_20261213_083634_val_split"],
         "train_samples": int(len(train_data["y"])),
         "train_pos": int(train_data["y"].sum()),
         "train_neg": int((train_data["y"] == 0).sum()),
         "val_samples_flat": int(len(val_1815_flat["y"])),
         "val_samples_arch": int(len(val_1815_arch["y"])),
         "val_samples_stage_blue": int(len(val_stage_blue["y"])),
+        "val_samples_diffuse": int(len(diffuse_val["y"])),
         "temperature": round(temp_T, 4),
         "logit_bias": round(logit_bias, 4),
         "threshold": round(opt_thr, 4),
@@ -1846,6 +2587,8 @@ def main() -> int:
             "int8_bent_arch": _round_metrics(m_int8_arch),
             "stage_blue": _round_metrics(m_stage),
             "stage_blue_int8": _round_metrics(m_stage_i8),
+            "diffuse_val": _round_metrics(m_diffuse),
+            "diffuse_val_int8": _round_metrics(m_diffuse_i8),
             "white_keys": _round_metrics(m_white),
             "black_keys": _round_metrics(m_black),
             "shadow_mask_peak_touch": round(pos_mask_peak, 4),
@@ -1854,6 +2597,12 @@ def main() -> int:
         "export": export_info,
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    web_models_dir = REPO_ROOT / "web" / "public" / "models"
+    web_models_dir.mkdir(parents=True, exist_ok=True)
+    for src in (fp32_path, int8_path, meta_path):
+        shutil.copy2(src, web_models_dir / src.name)
+    print(f"[Web] Copied artifacts to {web_models_dir}")
 
     if args.drive_out_dir is not None:
         args.drive_out_dir.mkdir(parents=True, exist_ok=True)
